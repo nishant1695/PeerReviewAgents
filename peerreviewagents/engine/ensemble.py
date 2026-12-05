@@ -9,7 +9,9 @@ from .ensemble_references import recover
 from .evidence_handles import (build_registry,with_evidence_handles,constrain_manuscript_handles,
                               hydrate_response,source_card_handles)
 from .external_evidence import SourceClient,bind_sources,validate_references
-from .model_runtime import model_call,require_subscription,jsonl,source_manifest
+from .file_lock import exclusive_lock
+from .model_runtime import model_call,require_subscription,jsonl,source_manifest,verify_credentials
+from .models import OPENROUTER, evidence_policy, provider_for, reasoning_effort
 from .review_schema import with_external_evidence
 from .storage import read,write,digest
 
@@ -64,36 +66,58 @@ def combine_reviews(paper,records):
 
 def _prepare(out,billing,protocol):
     if out.exists():raise ValueError('Use a fresh ensemble output directory')
-    verification=read(billing)
-    from .billing import verify_billing
-    verify_billing(verification,provider=protocol['provider'])
+    provider = protocol['provider']
+    verify_credentials(billing, provider)
     out.mkdir(parents=True)
     write(out/'protocol.json',protocol)
-    shutil.copy2(billing,out/'billing_confirmation.json')
-    require_subscription(out)
+    if provider != OPENROUTER:
+        shutil.copy2(billing,out/'billing_confirmation.json')
+        require_subscription(out)
 
 
 def _protocol(model,reviewers,token_budget):
-    from .models import provider_for
-    return {'provider':provider_for(model),'model':model,'effort':'medium','held_out_runs_authorized':False,
+    provider = provider_for(model)
+    return {'provider':provider,'model':model,'effort':reasoning_effort(provider),'held_out_runs_authorized':False,
         'max_calls_per_condition':1,'observed_token_stop':token_budget,'call_timeout_seconds':900,
         'max_source_images':10,'image_budget_version':'evidence-v1','mode':'ensemble',
         'reviewers':reviewers,'total_generation_calls':reviewers+1,'token_launch_budget':token_budget,
         'independent_tool_allowance':4,'debate_tool_allowance':2,'version':'ensemble-v3'}
 
 
+def inherit_source_cache(cache_roots, destination):
+    """Reuse the first response per URL and verify the provenance of every reviewer response."""
+    hashes = set()
+    for cache in cache_roots:
+        for raw in Path(cache).glob('*.raw'):
+            metadata = raw.with_suffix('.json')
+            if not raw.is_file() or not metadata.is_file():
+                continue
+            record = read(metadata)
+            raw_hash = digest(raw.read_bytes())
+            url = record.get('source_url')
+            if not isinstance(url, str) or digest(url) != raw.stem or record.get('raw_sha256') != raw_hash:
+                raise ValueError('Invalid reviewer source cache record')
+            hashes.add(raw_hash)
+            if not (destination/raw.name).exists():
+                destination.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(raw, destination/raw.name)
+                shutil.copy2(metadata, destination/metadata.name)
+    return hashes
+
+
 def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5.6-terra',
                    token_budget=750000,domain_support=True,evidence_mode='current',cache_roots=(),
                    source_packet=None,historical_snapshots=None,evidence_memos=(),
-                   synthesis_policy='debate',reused_drafts=False):
+                   synthesis_policy='debate',reused_drafts=False,max_output_tokens=None,live_retrieval=True):
     """Shared debate implementation for fresh discovery and explicitly recorded reused drafts."""
     from .ensemble_debate import (ensemble_schema, ensemble_prompt, ordinary_synthesis_prompt, augment_ledger,
                                   normalize_new_decisions, adjudicated_secondary,
                                   audit_only_secondary, attach_adjudicated_secondary,
-                                  constrain_ledger_identifiers)
+                                  constrain_ledger_identifiers, constrain_component_destinations,
+                                  withhold_secondary_replacements)
     from .reviewer import handle_manuscript,HANDLE_INSTRUCTION
     from .synthesis_validation import (INSTRUCTION, VERSION, destination_diagnostics, preflight_receipts,
-                                       component_contract, component_diagnostics)
+                                       component_contract, component_diagnostics, validate_draft)
     root,out=Path(workspace).resolve(),Path(out).resolve()
     if synthesis_policy not in ('debate', 'ordinary'):
         raise ValueError('Synthesis policy must be debate or ordinary')
@@ -105,11 +129,15 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
     validate_options(len(records),token_budget)
     paper=verify_workspace(root)
     protocol=_protocol(model,len(records),token_budget)
+    if max_output_tokens is not None:
+        protocol['max_output_tokens'] = max_output_tokens
+    policy = evidence_policy(source_packet, live_retrieval=live_retrieval)
+    external_limit = 2 if policy == 'live' else 0
+    allow_external = policy != 'none' or historical_snapshots is not None
     if reused_drafts:
         protocol.update(mode='saved-draft-synthesis', total_generation_calls=1, discovery_calls=0)
     protocol.update(evidence_mode=evidence_mode,
-                    evidence_policy='frozen' if source_packet is not None else 'live',
-                    live_retrieval=source_packet is None, synthesis_policy=synthesis_policy,
+                    evidence_policy=policy, live_retrieval=policy == 'live', synthesis_policy=synthesis_policy,
                     synthesis_preflight=VERSION, synthesis_validation_checks=2)
     memos=[]
     memo_images=[]
@@ -127,19 +155,13 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
             ledger['investigation_context']['focused_evidence_memos']=memos
         write(out/'debate-ledger.json',ledger)
         write(out/'input-reviews.json',records)
-        sources=SourceClient(out/'sources',out/'source-cache',2,evidence_mode,cutoff,
+        sources=SourceClient(out/'sources',out/'source-cache',external_limit,evidence_mode,cutoff,
             frozen_cache=source_packet,
             frozen_hashes=packet_manifest) if domain_support else None
         cards={}
-        for cache in cache_roots:
-            for path in Path(cache).glob('*'):
-                if not path.is_file():continue
-                target=out/'source-cache'/path.name
-                if target.exists() and target.read_bytes()!=path.read_bytes():raise ValueError('Conflicting reviewer source cache records')
-                target.parent.mkdir(parents=True,exist_ok=True)
-                shutil.copy2(path,target)
-        evidence_caches=[out/'source-cache']+([Path(source_packet)] if source_packet else [])
-        hashes={digest(p.read_bytes()) for cache in evidence_caches for p in cache.glob('*.raw') if p.is_file()}
+        hashes=inherit_source_cache(cache_roots, out/'source-cache')
+        hashes.update(sha for name, sha in (packet_manifest or {}).items() if name.endswith('.raw'))
+        retrieval_fields = {'retrieved_at', 'cache_hit'}
         for record in records:
             review=record['review']
             validate_references(review,review.get('source_cards',[]))
@@ -147,8 +169,10 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
                 if card.get('eligible') and card.get('raw_sha256') not in hashes:
                     raise ValueError('External evidence lacks a preserved raw source')
                 ident=card['evidence_id']
-                if ident in cards and cards[ident]!=card:raise ValueError('Conflicting reviewer evidence cards')
-                cards[ident]=card
+                previous = cards.setdefault(ident, card)
+                if previous != card and ({k: v for k, v in previous.items() if k not in retrieval_fields}
+                                         != {k: v for k, v in card.items() if k not in retrieval_fields}):
+                    raise ValueError('Conflicting reviewer evidence cards')
         if cards and sources is None:raise ValueError('External cards require domain evidence support')
         if sources:write(out/'sources/cards.json',list(cards.values()))
         image_paths=[]
@@ -162,13 +186,22 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
         schema=ensemble_schema()
         if sources:
             schema=with_external_evidence(schema)
-        schema=constrain_manuscript_handles(with_evidence_handles(schema),build_registry(paper))
+        schema=constrain_manuscript_handles(
+            with_evidence_handles(schema), build_registry(paper), allow_external=allow_external)
         schema=constrain_ledger_identifiers(schema,ledger)
+        if protocol['provider'] == OPENROUTER:
+            schema = constrain_component_destinations(schema)
         card_context=[{**c,'evidence_handles':[h.model_record() for h in source_card_handles(c)]} for c in cards.values()]
         prompt_builder = ensemble_prompt if synthesis_policy == 'debate' else ordinary_synthesis_prompt
         prompt=prompt_builder(paper,handle_manuscript(paper),ledger,source_cards=card_context if sources else None)
         prompt+=INSTRUCTION+component_contract(ledger)
+        if protocol['provider'] == OPENROUTER:
+            prompt += ('\nWrite final findings before assigning component destinations. Copy a short exact '
+                       'substring from the actual final comment for each preserved component. Number findings '
+                       'from 1. Use 0 and an empty quotation for deferred or resolved components.')
         prompt+='\nEach reviewer may supply up to ten candidates. The pooled ledger can exceed ten. Decide every supplied issue.\n'+HANDLE_INSTRUCTION
+        if not allow_external:
+            prompt += '\nCite manuscript handles for evidence. Leave all source_evidence arrays empty.'
         if memos:
             memo_instruction = ('Assess how each memo affects the support and remaining uncertainty for its issue.'
                                 if synthesis_policy == 'ordinary' else
@@ -179,7 +212,7 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
         config={'paper':str(root),'output':str(out/'investigations'/stage),'cache':str(out/'source-cache'),
                 'tool_limit':2,'literature_cutoff':cutoff,'evidence_handles':True,
                 'synthesis_ledger':str(out/'debate-ledger.json')}
-        if sources:config.update(tool_profile='domains-v1',source_state=str(out/'sources'),external_request_limit=2,evidence_mode=evidence_mode)
+        if sources:config.update(tool_profile='domains-v1',source_state=str(out/'sources'),external_request_limit=external_limit,evidence_mode=evidence_mode)
         if source_packet:config.update(source_packet=str(source_packet),source_packet_manifest=packet_manifest)
         if historical_snapshots:config['historical_snapshots']=str(Path(historical_snapshots).resolve())
         write(out/'execution/workspace/tool-config.json',config)
@@ -189,6 +222,11 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
             'synthesis_policy':synthesis_policy,'synthesis_tool_limit':2})
         raw=model_call(protocol,out/'execution',prompt,schema,tools=True,label='ensemble-'+stage,images=image_paths)
         write(out/'responses'/(stage+'-model.json'),raw)
+        withheld = []
+        if protocol['provider'] == OPENROUTER:
+            raw, withheld = withhold_secondary_replacements(raw)
+            if withheld:
+                write(out/'responses'/(stage+'-guarded-model.json'), raw)
         hydrated=hydrate_response(raw,build_registry(paper,sources.cards() if sources else []))
         final={**normalize_new_decisions(hydrated['response']),'evidence_handle_audit':hydrated['audit']}
         write(out/'responses'/(stage+'.json'),final)
@@ -197,8 +235,15 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
         for i,candidate in enumerate(final.get('new_candidates',[]),1):
             checked=normalize_review(paper,{'summary':'New candidate','findings':[candidate['finding']]},'new-'+str(i))
             candidate['finding']=checked['findings'][0]
-        augmented=augment_ledger(final,ledger,paper,sources.cards() if sources else None,validate=False,
-                                 require_adjudicated_secondary=True)
+        source_cards = sources.cards() if sources else None
+        try:
+            augmented=augment_ledger(final,ledger,paper,source_cards,validate=False,
+                                     require_adjudicated_secondary=True)
+        except ValueError:
+            validation = validate_draft(raw,ledger,paper,source_cards)
+            validation['secondary_replacements_withheld'] = withheld
+            write(out/'synthesis-validation.json', validation)
+            raise
         write(out/'augmented-ledger.json',augmented)
         presentation=recover(final,augmented,paper,sources.cards() if sources else None)
         component_problems,component_ledger=component_diagnostics(raw,ledger)
@@ -207,6 +252,7 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
             'problems':component_problems+destination_diagnostics(final,augmented,presentation.get('changed_fields',[]))
                 if presentation['recovered'] is None and presentation['original']['status']=='failure' else [],
             'component_ledger':component_ledger,
+            'secondary_replacements_withheld':withheld,
             'reference_recovery':{k:v for k,v in presentation.items() if k!='recovered'},
             'preflight':preflight_receipts(out/'investigations'/stage/'synthesis-preflight',raw)})
         write(out/'presentation-audit.json',{k:v for k,v in presentation.items() if k!='recovered'})
@@ -236,8 +282,7 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
 def ensemble_review(workspace,output,billing,cutoff,reviewers=2,token_budget=750000,
                     scaffold_root=None,domain_support=True,evidence_mode='current',source_packet=None,
                     shared_images=None,historical_snapshots=None,model='gpt-5.6-terra',
-                    synthesis_policy='debate'):
-    from .reviewer import review,inspected_images
+                    synthesis_policy='debate',*,live_retrieval=True):
     validate_options(reviewers,token_budget)
     if synthesis_policy not in ('debate', 'ordinary'):
         raise ValueError('Synthesis policy must be debate or ordinary')
@@ -245,39 +290,93 @@ def ensemble_review(workspace,output,billing,cutoff,reviewers=2,token_budget=750
     paper=verify_workspace(root)
     if out==root:raise ValueError('Use a separate output directory')
     protocol=_protocol(model,reviewers,token_budget)
+    policy = evidence_policy(source_packet, live_retrieval=live_retrieval)
     protocol.update(evidence_mode=evidence_mode,
-                    evidence_policy='frozen' if source_packet is not None else 'live',
-                    live_retrieval=source_packet is None)
+                    evidence_policy=policy, live_retrieval=policy == 'live')
     _prepare(out,billing,protocol)
-    write(out/'manifest.json',{'paper_id':paper['id'],'code':source_manifest(Path(__file__).parent),
+    manifest = {'paper_id':paper['id'],'code':source_manifest(Path(__file__).parent),
         'plan':{'independent_reviewers':reviewers,'synthesis_passes':1,'synthesis_policy':synthesis_policy,
                 'max_generation_calls':reviewers+1,
-                'execution':'Fresh isolated sessions, scheduled sequentially to bound subscription usage.'}})
+                'execution':'Fresh isolated sessions, scheduled sequentially to bound usage.'}}
+    options = dict(scaffold_root=scaffold_root, domain_support=domain_support, evidence_mode=evidence_mode,
+                   source_packet=source_packet, shared_images=shared_images,
+                   historical_snapshots=historical_snapshots)
+    if protocol['provider'] == OPENROUTER:
+        from .resume import review_request
+        manifest['review_request'] = review_request(root, cutoff, **options)
+    with (out/'ensemble.lock').open('a') as lock:
+        exclusive_lock(lock)
+        write(out/'manifest.json',manifest)
+        return _run_ensemble(root,out,paper,billing,cutoff,protocol,options,synthesis_policy)
+
+
+def _run_ensemble(root,out,paper,billing,cutoff,protocol,options,synthesis_policy, *,
+                  reused=None, synthesis_model=None, max_output_tokens=None, budget=None):
+    from .reviewer import review, inspected_images
+    from .resume import archive_attempt, openrouter_usage, completed_synthesis
+
+    resuming = reused is not None
+    reused = reused or {}
+    reviewers = protocol['reviewers']
+    token_budget = protocol['token_launch_budget'] if budget is None else budget
+    model = protocol['model']
+    synthesis_model = synthesis_model or model
+    shared_images = options.get('shared_images') or []
+    evidence_options = {key: options[key] for key in
+                        ('domain_support', 'evidence_mode', 'source_packet', 'historical_snapshots')}
+    evidence_options['live_retrieval'] = protocol.get('live_retrieval', True)
+
+    def remaining():
+        if not resuming:
+            check_budget(out,token_budget,reviewers+1)
+            return token_budget - observed_usage(out)['observed_tokens']
+        usage = openrouter_usage(out)
+        if usage['unknown']:
+            raise ValueError('Unresolved OpenRouter usage in a previous attempt. Inspect its saved receipt.')
+        if usage['observed_tokens'] >= token_budget:
+            raise ValueError('Ensemble launch budget reached. Resume with a higher --token-budget if intended.')
+        return token_budget - usage['observed_tokens']
+
     records=[]
-    images=list(shared_images or [])
+    images=list(shared_images)
     try:
         for index in range(1,reviewers+1):
-            check_budget(out,token_budget,reviewers+1)
             target=out/f'reviewer-{index}'
-            write(out/'progress.json',{'status':'running','stage':f'reviewer-{index}','reviewers':reviewers})
-            review(root,target,billing,cutoff,mode='independent',scaffold_root=scaffold_root,
-                domain_support=domain_support,evidence_mode=evidence_mode,source_packet=source_packet,
-                shared_images=shared_images,historical_snapshots=historical_snapshots,model=model)
+            if index not in reused:
+                allowance = remaining()
+                if resuming:
+                    archive_attempt(out,target)
+                write(out/'progress.json',{'status':'running','stage':target.name,'reviewers':reviewers})
+                limit = {'token_budget': allowance} if protocol['provider'] == OPENROUTER else {}
+                review(root,target,billing,cutoff,mode='independent',scaffold_root=options.get('scaffold_root'),
+                    shared_images=shared_images,model=model,**evidence_options,**limit)
             path=target/'editor-package.json'
             records.append({'review':read(path),'provenance':{'reviewer_id':f'reviewer-{index}',
                 'paper_id':paper['id'],'source_review_path':str(path),'source_review_sha256':digest(path.read_bytes()),'origin':'fresh_independent_session'}})
             images.extend(p for p,label in inspected_images(paper,root,target/'investigations/independent',10))
-        check_budget(out,token_budget,reviewers+1)
         stage = 'debate' if synthesis_policy == 'debate' else 'ordinary-synthesis'
-        write(out/'progress.json',{'status':'running','stage':stage,'reviewers':reviewers})
-        package=debate_reviews(root,out/stage,billing,cutoff,records,images=images,model=model,
-            token_budget=token_budget-observed_usage(out)['observed_tokens'],domain_support=domain_support,
-            evidence_mode=evidence_mode,cache_roots=[out/f'reviewer-{i}/source-cache' for i in range(1,reviewers+1)],
-            source_packet=source_packet,historical_snapshots=historical_snapshots,
-            synthesis_policy=synthesis_policy)
+        target = out/stage
+        package = completed_synthesis(target,records,synthesis_model) if resuming else None
+        if package is None:
+            allowance = remaining()
+            if resuming:
+                for name in ('debate', 'ordinary-synthesis'):
+                    archive_attempt(out,out/name)
+            write(out/'progress.json',{'status':'running','stage':stage,'reviewers':reviewers})
+            package=debate_reviews(root,target,billing,cutoff,records,images=images,model=synthesis_model,
+                token_budget=allowance,cache_roots=[out/f'reviewer-{i}/source-cache' for i in range(1,reviewers+1)],
+                synthesis_policy=synthesis_policy,reused_drafts=len(reused)==reviewers,
+                max_output_tokens=max_output_tokens,**evidence_options)
+        if resuming:
+            manifest=read(out/'manifest.json')
+            manifest['plan'].update(synthesis_policy=synthesis_policy,synthesis_model=synthesis_model,
+                                    reused_reviewers=sorted(reused))
+            write(out/'manifest.json',manifest)
         write(out/'editor-package.json',package)
-        write(out/'progress.json',{'status':'complete','reviewers':reviewers,'usage':observed_usage(out)})
+        usage = openrouter_usage(out) if resuming else observed_usage(out)
+        write(out/'progress.json',{'status':'complete','reviewers':reviewers,'usage':usage})
         return read(out/'progress.json')
     except Exception as error:
-        write(out/'progress.json',{'status':'blocked','error':str(error),'usage':observed_usage(out)})
+        usage = openrouter_usage(out) if resuming else observed_usage(out)
+        write(out/'progress.json',{'status':'blocked','error':str(error),'usage':usage})
         raise

@@ -2,6 +2,8 @@
 from dataclasses import asdict, dataclass
 from types import MappingProxyType
 
+from .models import evidence_policy
+
 
 CONFIG_VERSION = 'paper-workbench-config-v1'
 
@@ -97,7 +99,7 @@ def resolved_review_config(request):
             'model': request.model, 'token_budget': request.token_budget,
             'evidence_mode': request.evidence_mode,
             'evidence_policy': ('none' if request.workflow == 'manuscript-only' else
-                                'frozen' if request.source_packet is not None else 'live'),
+                                evidence_policy(request.source_packet)),
             'source_packet_manifest': packet or None,
             'source_packet_manifest_sha256': (digest(json.dumps(packet, sort_keys=True))
                                               if packet else None),

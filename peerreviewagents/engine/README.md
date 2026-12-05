@@ -13,11 +13,49 @@ peerreview import manuscript.pdf workspace --xml manuscript.xml --supplements su
 peerreview verify workspace
 ```
 
-Sources stay local unless you explicitly run a model review. A review sends manuscript text and selected source images to the authenticated Codex or Claude Code subscription for the selected model, and sends focused literature queries to Crossref or Europe PMC.
+Import and verification run locally. A model review sends manuscript text and selected source images to the selected model provider. The evidence tools can send focused queries or exact identifiers to public literature and registry services.
 
 Import structured findings with `peerreview add-review workspace response.json --id review-name`. Findings contain a block ID, exact quote, kind, comment, evidence block IDs, and optional replacement. The schemas in `review_schema.py` are the current reference. Ambiguous anchors remain unplaced comments. Replacements introducing numerical literals are withheld. Overlapping accepted edits and stale source hashes are rejected.
 
 ## Investigation tools
+
+### OpenRouter
+
+Set `OPENROUTER_API_KEY` in your shell and choose an exact OpenRouter model ID that supports tools and JSON Schema structured output. Choose a vision-capable model for page and figure inspection.
+
+```bash
+peerreview import manuscript.pdf workspace
+peerreview review workspace run-output --provider openrouter \
+  --model publisher/model --literature-cutoff "$(date +%F)"
+peerreview report run-output
+```
+
+All model requests, including reviewer and synthesis calls, use the OpenRouter API. This route requires an OpenRouter API key and no subscription login or billing confirmation. Select a fresh output folder for each ensemble run.
+
+Live evidence lookups are available by default. The engine contacts public sources such as Europe PMC, Crossref, ClinicalTrials.gov and OSF directly through its evidence tools. The configured literature cutoff and request limits apply. Use `--source-packet` to restrict external lookups to saved evidence. Historical registry checks use curated records supplied via `--historical-snapshots`.
+
+The engine records usage from every OpenRouter response. `--token-budget` gates further requests based on observed usage. A request already in progress may spend beyond that threshold. The Python `ReviewRequest` accepts the same model ID with `billing_confirmation=None`.
+
+If an ensemble stops, resume the same run. The command verifies completed
+reviewer drafts against the manuscript, reuses them, runs any unfinished
+stages, and writes both reports. Failed stage files and their usage are
+preserved under `attempts/`.
+
+```bash
+peerreview resume run-output
+# Retry synthesis on a different OpenRouter model, with a larger output allowance.
+peerreview resume run-output --synthesis-policy ordinary \
+  --synthesis-model publisher/model --synthesis-max-output-tokens 32768
+```
+
+Use `--workspace` if the original workspace moved. Use `--token-budget` to
+change the total observed-token allowance for the run, including prior attempts.
+If a prior request has unresolved usage, resume stops until its usage can be
+established. Resuming a completed run regenerates both reports offline.
+Resuming an earlier run keeps its recorded evidence policy. Start a fresh run to
+enable live lookups for a review originally run with live evidence disabled.
+
+### Subscription providers
 
 `investigation.py` exposes a bounded MCP server for source reads and searches, PDF page and supplementary figure inspection, saved evidence notes, arithmetic, DOI metadata checks, and focused literature searches. Tool logs and retrieved metadata retain provenance. Search defaults to a publication cutoff configured per paper. Abstracts and DOI metadata are not treated as full-text support.
 

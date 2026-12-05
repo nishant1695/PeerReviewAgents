@@ -108,17 +108,26 @@ def report_blocks(run, workspace=None):
         raise ValueError('The workspace does not match the reviewed manuscript')
     reviewers = _reviewer_packages(run)
     synthesis = next((run / name for name in ('debate', 'ordinary-synthesis') if (run / name).is_dir()), None)
+    synthesis_protocol = (_optional(synthesis / 'protocol.json') or {}) if synthesis else {}
+    synthesis_model = synthesis_protocol.get('model')
+    if synthesis_model == protocol.get('model'):
+        synthesis_model = None
     first = _optional(run / 'reviewer-1' / 'protocol.json') or {}
     progress = _optional(run / 'progress.json') or {}
     status = progress.get('status', 'unknown')
     if status == 'running':
         status += ' (last recorded state, the run may have stopped)'
-    usage = observed_usage(run)
+    if protocol.get('provider') == 'openrouter':
+        from .resume import openrouter_usage
+        usage = openrouter_usage(run)
+    else:
+        usage = observed_usage(run)
     tokens = f"{usage['observed_tokens']:,}" + (' recorded, some usage is unknown' if usage['unknown'] else '')
     fields = [('Paper', (paper or {}).get('title')), ('Paper ID', paper_id),
               ('Source', (paper or {}).get('source_url')),
               ('Workflow', _workflow(protocol, len(reviewers), synthesis)),
               ('Model', f"{protocol.get('model')} ({protocol.get('provider')}, {protocol.get('effort')} effort)"),
+              ('Synthesis model', synthesis_model),
               ('Literature cutoff', protocol.get('literature_cutoff') or first.get('literature_cutoff')),
               ('Run status', status), ('Model calls', usage['calls']), ('Observed tokens', tokens),
               ('Component ledger', _ledger(_optional(synthesis / 'synthesis-validation.json') if synthesis else None)),

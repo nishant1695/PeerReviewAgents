@@ -8,7 +8,7 @@ def run_manuscript_only(request, paper, resolved_config):
     from .ensemble import _prepare, observed_usage
     from .evidence_handles import build_registry, constrain_manuscript_handles, hydrate_review_response, with_evidence_handles
     from .model_runtime import model_call, source_manifest
-    from .models import provider_for
+    from .models import provider_for, reasoning_effort
     from .review_schema import COMMON, REVIEW
     from .reviewer import HANDLE_INSTRUCTION, MAX_SOURCE_IMAGES, handle_manuscript
     from .storage import digest, read, write
@@ -46,8 +46,9 @@ def run_manuscript_only(request, paper, resolved_config):
                                        'reason': 'no attachable preview'})
     if len(images) > MAX_SOURCE_IMAGES:
         raise ValueError(f'Manuscript-only review has more than {MAX_SOURCE_IMAGES} unique source images. Prepare a complete bounded image set explicitly.')
+    provider = provider_for(request.model)
     protocol = {
-        'provider': provider_for(request.model), 'model': request.model, 'effort': 'medium',
+        'provider': provider, 'model': request.model, 'effort': reasoning_effort(provider),
         'held_out_runs_authorized': False, 'max_calls_per_condition': 1,
         'observed_token_stop': request.token_budget, 'call_timeout_seconds': 900,
         'max_source_images': MAX_SOURCE_IMAGES, 'image_budget_version': 'evidence-v1',

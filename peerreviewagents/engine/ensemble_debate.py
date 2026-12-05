@@ -16,6 +16,7 @@ NEW_FINDING['properties']['source_evidence'] = {
 }
 NEW_FINDING['required'].append('source_evidence')
 SECONDARY_FINDING = copy.deepcopy(NEW_FINDING)
+SECONDARY_FINDING['properties']['replacement'] = {'type': 'string', 'enum': ['']}
 SECONDARY_FINDING_OR_NULL = {'anyOf': [copy.deepcopy(SECONDARY_FINDING), {'type': 'null'}]}
 NEW_COMPONENT = copy.deepcopy(DEBATE_REVISION['properties']['decisions']['items']['properties']['components']['items'])
 NEW_COMPONENT['properties'].pop('component_id')
@@ -46,6 +47,41 @@ ENSEMBLE_DEBATE['required'].append('new_candidates')
 def ensemble_schema():
     """Return the debate response schema with up to five new candidates."""
     return copy.deepcopy(ENSEMBLE_DEBATE)
+
+
+def constrain_component_destinations(schema):
+    """Give structured-output models one schema branch per kind of destination."""
+    result = copy.deepcopy(schema)
+    fields = result['properties']
+    known = fields['decisions']['items']['properties']['components']['items']
+    new = fields['new_candidates']['items']['properties']['decision']['properties']['component']
+    for component in (known, new):
+        preserved, unselected = copy.deepcopy(component), copy.deepcopy(component)
+        preserved['properties'].update(
+            treatment={'type': 'string', 'enum': ['preserved']},
+            final_finding_number={'type': 'integer', 'minimum': 1, 'maximum': 5},
+            final_quote={'type': 'string', 'minLength': 1})
+        unselected['properties'].update(
+            treatment={'type': 'string', 'enum': ['resolved', 'deferred']},
+            final_finding_number={'type': 'integer', 'enum': [0]},
+            final_quote={'type': 'string', 'enum': ['']})
+        component.clear()
+        component['anyOf'] = [preserved, unselected]
+    return result
+
+
+def withhold_secondary_replacements(response):
+    """Retain author-facing comments while withholding optional secondary edits."""
+    guarded = copy.deepcopy(response)
+    decisions = [(d['issue_id'], d) for d in guarded['decisions']]
+    decisions.extend((c['issue_id'], c['decision']) for c in guarded.get('new_candidates', []))
+    withheld = []
+    for issue_id, decision in decisions:
+        finding = decision.get('secondary_finding')
+        if isinstance(finding, dict) and finding.get('replacement'):
+            finding['replacement'] = ''
+            withheld.append(issue_id)
+    return guarded, withheld
 
 
 def _identifier_choice(values):

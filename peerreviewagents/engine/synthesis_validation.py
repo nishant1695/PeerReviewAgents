@@ -93,10 +93,12 @@ def destination_diagnostics(value, ledger, reference_changes=()):
             context = {'issue_id': issue_id, 'component_id': component.get('component_id')}
             number, quote = component.get('final_finding_number'), component.get('final_quote')
             for change in reference_changes:
-                if (change.get('field') == 'final_quote' and change.get('issue_id') == issue_id
-                        and change.get('component_id') == component.get('component_id')
-                        and change.get('before') == quote):
-                    quote = change['after']
+                if (change.get('issue_id') == issue_id
+                        and change.get('component_id') == component.get('component_id')):
+                    if change.get('field') == 'final_quote' and change.get('before') == quote:
+                        quote = change['after']
+                    elif change.get('field') == 'final_finding_number' and change.get('before') == number:
+                        number = change['after']
             if component.get('treatment') == 'preserved':
                 if type(number) is not int or not 1 <= number <= len(findings):
                     problems.append({**context, 'code': 'missing_final_finding', 'final_finding_number': number})

@@ -1,4 +1,4 @@
-"""Restricted repair for formatting-only debate component references."""
+"""Restricted repair for unambiguous debate component references."""
 import copy
 import re
 
@@ -51,6 +51,8 @@ def _repair_quotes(value):
     revised = copy.deepcopy(value)
     receipts = []
     findings = revised.get('findings', [])
+    comments = [f['comment'] if isinstance(f, dict) and isinstance(f.get('comment'), str) else ''
+                for f in findings]
     for decision in revised.get('decisions', []):
         if not isinstance(decision, dict):
             continue
@@ -60,12 +62,17 @@ def _repair_quotes(value):
             before = component.get('final_quote')
             number = component.get('final_finding_number')
             if (not isinstance(before, str) or len(re.findall(r'\b\w+\b', before)) < 3
-                    or type(number) is not int or not 1 <= number <= len(findings)):
+                    or type(number) is not int):
                 continue
-            comment = findings[number - 1].get('comment') if isinstance(findings[number - 1], dict) else None
-            if not isinstance(comment, str):
-                continue
+            comment = comments[number - 1] if 1 <= number <= len(findings) else ''
             if before in comment:
+                continue
+            exact = [index for index, text in enumerate(comments, 1) if before in text]
+            if len(exact) == 1:
+                component['final_finding_number'] = exact[0]
+                receipts.append({'issue_id': decision.get('issue_id'),
+                                 'component_id': component.get('component_id'),
+                                 'field': 'final_finding_number', 'before': number, 'after': exact[0]})
                 continue
             matches = {}
             for candidate in _variants(before):
@@ -88,7 +95,7 @@ def _repair_quotes(value):
 
 
 def recover(value, ledger, paper, source_cards=None):
-    """Recover only uniquely provable final-quote formatting differences."""
+    """Recover a unique exact destination or a provable formatting difference."""
     initial = recover_presentation(value, ledger, paper, source_cards)
     if _error(initial) != DESTINATION_ERROR:
         return initial
@@ -114,4 +121,4 @@ def recover(value, ledger, paper, source_cards=None):
                 'changed_fields': all_receipts}
     return {'original': initial['original'], 'recovered': recovered,
             'audit': checked.get('audit'), 'changed_fields': all_receipts,
-            'limitation': 'Only a uniquely located final-quote formatting difference was repaired.'}
+            'limitation': 'Only a unique exact destination or a final-quote formatting difference was repaired.'}

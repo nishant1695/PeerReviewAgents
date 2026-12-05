@@ -17,8 +17,8 @@ into immutable source blocks with evidence handles, runs independent reviewers
 against bounded manuscript and literature tools, synthesizes their findings
 through an audited debate, and validates every quote and location before a
 finding reaches the editor package. It runs on a Codex or Claude Code
-subscription, makes no API-key calls, and writes reports from saved JSON
-without any further inference.
+subscription or with an OpenRouter API key. Reports are rendered from saved
+JSON without any further inference.
 
 The LangGraph panel described in the rest of this README is **legacy**. It
 still works, unchanged, as `peerreview <manuscript>` or
@@ -49,6 +49,8 @@ peerreview report run-output
 ```
 
 The headless API for embedding the engine is `peerreviewagents.engine.api`.
+To run the evidence-linked engine with an OpenRouter API key, see the
+[OpenRouter command](peerreviewagents/engine/README.md#openrouter).
 
 ## Pipeline
 

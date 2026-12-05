@@ -1,4 +1,4 @@
-"""Subscription-only model transport with bounded calls and durable receipts."""
+"""Model transports with bounded calls and durable receipts."""
 from __future__ import annotations
 
 import base64
@@ -22,7 +22,7 @@ import threading
 import time
 
 from pathlib import Path
-from .models import PROVIDER_MODELS
+from .models import OPENROUTER, provider_for, reasoning_effort
 
 class StudyBlocked(RuntimeError):
     pass
@@ -72,7 +72,7 @@ def clean_env():
         if key.startswith(("ANTHROPIC_", "PEERREVIEW_", "OPENAI_")) or key in {
             "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
             "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
-            "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
+            "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENROUTER_API_KEY",
         }:
             del env[key]
     env["CLAUDE_CODE_DISABLE_FAST_MODE"] = "1"
@@ -128,18 +128,36 @@ def require_subscription(root):
         raise StudyBlocked(str(error)) from error
     return status
 
+def verify_credentials(billing, provider):
+    if provider == OPENROUTER:
+        from .openrouter import api_key
+        api_key()
+        return
+    if billing is None:
+        raise ValueError('A billing confirmation is required for subscription providers')
+    from .billing import verify_billing
+    verify_billing(read_json(billing), provider=provider)
+
+
 def validate_protocol(protocol):
-    pinned = PROVIDER_MODELS
-    if protocol.get("provider") not in pinned or protocol.get("model") not in pinned[protocol["provider"]]:
+    try:
+        provider = provider_for(protocol.get("model"))
+    except ValueError:
+        provider = None
+    if provider is None or provider != protocol.get("provider"):
         raise StudyBlocked("Unapproved provider or model. No automatic fallback is permitted.")
     if protocol.get("held_out_runs_authorized"):
         raise StudyBlocked("This runner is limited to one development paper.")
-    if protocol.get("effort") != "medium":
-        raise StudyBlocked("Unapproved reasoning effort. This runner is pinned to medium.")
+    if protocol.get("effort") != reasoning_effort(provider):
+        raise StudyBlocked(f"Unapproved reasoning effort. {provider} uses {reasoning_effort(provider)}.")
     for key in ("max_calls_per_condition", "observed_token_stop", "call_timeout_seconds"):
         value = protocol.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise StudyBlocked(f"Protocol field {key} must be a positive integer.")
+    if "max_output_tokens" in protocol:
+        limit = protocol["max_output_tokens"]
+        if type(limit) is not int or limit <= 0:
+            raise StudyBlocked("Protocol field max_output_tokens must be a positive integer.")
 
 def source_manifest(path):
     return {str(p.relative_to(path)): digest(p.read_bytes()) for p in sorted(Path(path).rglob("*"))
@@ -208,6 +226,8 @@ def request_identity(protocol, prompt, schema, tools, images, work):
     if protocol.get("provider") == "claude-code":
         # Claude Code runs replace the default system prompt, so the replacement is part of the request.
         request["system_prompt"] = CLAUDE_SYSTEM_PROMPT
+    elif protocol.get("provider") == OPENROUTER:
+        request["transport"] = "openrouter-chat-v2"
     return digest(request)
 
 def observed_codex_tokens(events):
@@ -279,7 +299,7 @@ CLAUDE_SYSTEM_PROMPT = ("You are a careful scientific manuscript reviewer in a b
                         "Follow the instructions in the user message exactly. "
                         "Return the final answer through the structured output tool.")
 CLAUDE_TOOL_PREFIX = "mcp__manuscript__"
-CLAUDE_IMAGE_TYPES = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
+SOURCE_IMAGE_TYPES = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
                       (b"GIF87a", "image/gif"), (b"GIF89a", "image/gif"))
 CLAUDE_IMAGE_LIMIT = 5 * 1024 * 1024
 CLAUDE_SCHEMA_LIMIT = 120000
@@ -349,9 +369,7 @@ def claude_input(prompt, images):
     content = [{"type": "text", "text": prompt}]
     for path in images:
         data = path.read_bytes()
-        media = next((kind for magic, kind in CLAUDE_IMAGE_TYPES if data.startswith(magic)), None)
-        if media is None and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-            media = "image/webp"
+        media = source_media_type(data)
         if media is None:
             raise StudyBlocked(f"Claude Code accepts PNG, JPEG, GIF or WebP source images. Unsupported: {path.name}")
         encoded = base64.b64encode(data).decode()
@@ -359,6 +377,12 @@ def claude_input(prompt, images):
             raise StudyBlocked(f"Source image exceeds the 5 MB Claude image limit: {path.name}")
         content.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": encoded}})
     return json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
+
+
+def source_media_type(data):
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return next((kind for magic, kind in SOURCE_IMAGE_TYPES if data.startswith(magic)), None)
 
 def claude_stream_problem(event, tools):
     """Name an event that shows API-key billing, paid extra usage or tools outside the manuscript server."""
@@ -520,6 +544,8 @@ def model_call(protocol, out, prompt, schema, *, tools=False, label="call", imag
         raise StudyBlocked("A prior attempt failed. Inspect it and use a new attempt directory to retry.")
     started_path = out / "calls" / f"{identity}.started.json"
     if started_path.exists():
+        if protocol["provider"] == OPENROUTER:
+            raise StudyBlocked("An interrupted OpenRouter attempt has no complete receipt. It cannot be replayed automatically.")
         started = read_json(started_path)
         recover = recover_codex_call if protocol["provider"] == "codex" else recover_claude_call
         recovered = recover(out, identity, started)
@@ -542,6 +568,10 @@ def model_call(protocol, out, prompt, schema, *, tools=False, label="call", imag
         raise StudyBlocked("Pilot call limit reached. Outputs have been saved.")
     if sum(row.get("observed_tokens", 0) for row in prior) >= protocol["observed_token_stop"]:
         raise StudyBlocked("Pilot observed-token stop reached. Outputs have been saved.")
+    command = None
+    if protocol["provider"] == OPENROUTER:
+        from .openrouter import api_key, run_openrouter
+        key = api_key()
     if protocol["provider"] == "claude-code":
         command = claude_command(protocol, schema, tools, work)
         payload = claude_input(prompt, images)
@@ -581,6 +611,11 @@ def model_call(protocol, out, prompt, schema, *, tools=False, label="call", imag
     except FileExistsError as exc:
         raise StudyBlocked("This request was started by another launcher. Inspect it before continuing.") from exc
     try:
+        if protocol["provider"] == OPENROUTER:
+            remaining = protocol["observed_token_stop"] - sum(row["observed_tokens"] for row in prior)
+            value = run_openrouter(key, protocol, work, prompt, schema, tools, images, remaining, record)
+            record.update(ok=True, value=value)
+            return value
         stdout_path = out / "calls" / f"{identity}.events.jsonl"
         stderr_path = out / "calls" / f"{identity}.stderr.txt"
         if protocol["provider"] == "claude-code":

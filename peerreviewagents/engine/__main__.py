@@ -6,27 +6,35 @@
 import argparse
 from pathlib import Path
 
-from .models import DEFAULT_MODELS, SUBSCRIPTION_MODELS, provider_for
+from .models import DEFAULT_MODELS, OPENROUTER, PROVIDERS, provider_for
 from .storage import read
 
-MODEL_HELP=('Exact model ID. Without it, the default for --provider is used: '+
+MODEL_HELP=('Exact model ID. OpenRouter requires publisher/model. Subscription defaults: '+
             ', '.join(f'{model} for {provider}' for provider,model in DEFAULT_MODELS.items())+'.')
 
-COMMANDS = ('import', 'verify', 'add-review', 'result-map', 'review', 'investigate',
+COMMANDS = ('import', 'verify', 'add-review', 'result-map', 'review', 'resume', 'investigate',
             'confirm-billing', 'report', 'checks')
 
 
 def add_model_arguments(parser):
-    parser.add_argument('--provider',choices=tuple(DEFAULT_MODELS),help='Subscription transport (default codex)')
-    parser.add_argument('--model',choices=SUBSCRIPTION_MODELS,help=MODEL_HELP)
+    parser.add_argument('--provider',choices=PROVIDERS,help='Model transport (default codex)')
+    parser.add_argument('--model',help=MODEL_HELP)
 
 
 def resolve_model(parser,args):
     """Fill the provider default and reject a model that belongs to another provider."""
+    if args.provider == OPENROUTER and args.model is None:
+        parser.error('--provider openrouter requires --model publisher/model')
     if args.model is None:
         args.model=DEFAULT_MODELS[args.provider or 'codex']
-    elif args.provider and provider_for(args.model)!=args.provider:
+    try:
+        provider = provider_for(args.model)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.provider and provider!=args.provider:
         parser.error(f'{args.model} is not a {args.provider} model')
+    if provider != OPENROUTER and args.billing_confirmation is None:
+        parser.error('--billing-confirmation is required for subscription providers')
 
 
 def add_subcommands(sub):
@@ -47,10 +55,10 @@ def add_subcommands(sub):
     p=sub.add_parser('result-map',help='Map reported results to their source blocks')
     p.add_argument('workspace')
     p.add_argument('--output',required=True)
-    p=sub.add_parser('review',help='Run one evidence-linked review on a subscription transport')
+    p=sub.add_parser('review',help='Run an evidence-linked review using OpenRouter or a subscription')
     p.add_argument('workspace')
     p.add_argument('output')
-    p.add_argument('--billing-confirmation',required=True)
+    p.add_argument('--billing-confirmation',help='Required for Codex and Claude Code subscriptions')
     p.add_argument('--literature-cutoff',required=True,help='Latest eligible publication date, YYYY-MM-DD')
     p.add_argument('--mode',choices=('ensemble','independent','plain','workspace','panel','self-revision'),default='ensemble')
     p.add_argument('--reviewers',type=int,default=2,help='Independent discovery reviewers for ensemble mode, from 1 to 16 (default 2)')
@@ -62,12 +70,19 @@ def add_subcommands(sub):
     p.add_argument('--evidence-mode',choices=('current','historical'),default='current',help='Current records or cutoff-restricted historical evidence')
     p.add_argument('--source-packet',help='Frozen source cache for comparison runs, with live source retrieval disabled')
     p.add_argument('--historical-snapshots',help='Curated, hash-verified registration snapshot directory')
+    p=sub.add_parser('resume',help='Continue an OpenRouter ensemble using its finished reviewer drafts')
+    p.add_argument('run',help='Existing OpenRouter ensemble output folder')
+    p.add_argument('--workspace',help='Original verified workspace, if it has moved')
+    p.add_argument('--synthesis-model',help='Exact OpenRouter model ID for synthesis')
+    p.add_argument('--synthesis-policy',choices=('debate','ordinary'),help='Override the saved synthesis policy')
+    p.add_argument('--synthesis-max-output-tokens',type=int,help='Per-request output token limit for synthesis')
+    p.add_argument('--token-budget',type=int,help='Override the total observed token budget, including previous attempts')
     p=sub.add_parser('investigate',help='Run one focused evidence investigation with at most two tools')
     p.add_argument('workspace')
     p.add_argument('output')
     p.add_argument('--question',required=True)
     p.add_argument('--block',action='append',required=True,help='Whole source block to include, repeat up to sixteen times')
-    p.add_argument('--billing-confirmation',required=True)
+    p.add_argument('--billing-confirmation',help='Required for Codex and Claude Code subscriptions')
     p.add_argument('--literature-cutoff',required=True)
     add_model_arguments(p)
     p=sub.add_parser('confirm-billing',help='Record that this Claude subscription cannot buy paid extra usage')
@@ -120,6 +135,16 @@ def dispatch(parser,args):
                      domain_support=not args.legacy_tools,evidence_mode=args.evidence_mode,source_packet=args.source_packet,
                      historical_snapshots=args.historical_snapshots,model=args.model,reviewers=args.reviewers,
                      token_budget=args.token_budget,shared_images=args.source_image))
+    elif args.command=='resume':
+        from .model_runtime import StudyBlocked
+        from .resume import resume_ensemble
+        try:
+            result = resume_ensemble(args.run, workspace=args.workspace, synthesis_model=args.synthesis_model,
+                synthesis_policy=args.synthesis_policy, max_output_tokens=args.synthesis_max_output_tokens,
+                token_budget=args.token_budget)
+        except (OSError, StudyBlocked, ValueError) as error:
+            parser.exit(1, f'Resume stopped: {error}\n')
+        print(result)
     elif args.command=='confirm-billing':
         from .billing import claude_billing_record
         from .model_runtime import auth_status

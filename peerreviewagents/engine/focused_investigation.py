@@ -4,12 +4,11 @@ import shutil
 import time
 from pathlib import Path
 from .annotations import verify_workspace
-from .billing import verify_billing
 from .domain_registry import route, context
 from .evidence_handles import build_registry
 from .investigation_policy import INSTRUCTION, with_tool_checks, audit_tool_checks
-from .model_runtime import model_call, require_subscription, source_manifest, jsonl
-from .models import CLAUDE_MODELS, provider_for
+from .model_runtime import model_call, require_subscription, source_manifest, jsonl, verify_credentials
+from .models import CLAUDE_MODELS, OPENROUTER, provider_for, reasoning_effort
 from .review_schema import obj, STRING, STRINGS
 from .source_payload import text_block
 from .storage import read, write, digest
@@ -59,24 +58,28 @@ def investigate(workspace, output, billing, cutoff, question, block_ids, model='
     paper = verify_workspace(root)
     if not isinstance(question, str) or not 10 <= len(question.strip()) <= 1600:
         raise ValueError('Supply a concrete scientific question of at most 1600 characters')
-    if model not in ('gpt-5.6-terra', 'gpt-5.6-sol', *CLAUDE_MODELS):
-        raise ValueError('Select Terra, Sol, or a supported Claude model')
     provider = provider_for(model)
+    if provider != OPENROUTER and model not in ('gpt-5.6-terra', 'gpt-5.6-sol', *CLAUDE_MODELS):
+        raise ValueError('Select Terra, Sol, a supported Claude model, or an OpenRouter model ID')
     selected = packet(paper, block_ids)
-    confirmation = read(billing)
-    if provider == 'claude-code':
-        verify_billing(confirmation, provider=provider)
-    elif not confirmation.get('no_paid_credits_verified') or not 0 <= time.time()-confirmation.get('checked_at',0) < 86400:
-        raise ValueError('Recent subscription and zero-paid-credit check required')
+    if provider == 'codex':
+        confirmation = read(billing)
+        if not confirmation.get('no_paid_credits_verified') or not 0 <= time.time()-confirmation.get('checked_at',0) < 86400:
+            raise ValueError('Recent subscription and zero-paid-credit check required')
+    else:
+        verify_credentials(billing, provider)
+    external_limit = 2
     out.mkdir(parents=True, exist_ok=False)
     protocol = {'version': 'focused-investigation-v2', 'provider': provider, 'model': model,
-        'effort': 'medium', 'held_out_runs_authorized': False, 'max_calls_per_condition': 1,
+        'effort': reasoning_effort(provider), 'held_out_runs_authorized': False, 'max_calls_per_condition': 1,
         'observed_token_stop': 100000, 'call_timeout_seconds': 600,
-        'tool_limit': 2, 'external_request_limit': 2, 'automatic_retries': False,
+        'tool_limit': 2, 'external_request_limit': external_limit, 'automatic_retries': False,
+        'evidence_policy': 'live', 'live_retrieval': True,
         'limitation': 'The observed-token stop is a launch guard, not a hard limit within one session.'}
     write(out/'protocol.json', protocol)
-    shutil.copy2(billing, out/'billing_confirmation.json')
-    require_subscription(out)
+    if provider != OPENROUTER:
+        shutil.copy2(billing, out/'billing_confirmation.json')
+        require_subscription(out)
     profile = route(paper)
     prompt = ('Investigate the question below, not the entire paper. Return a concise evidence memo, about 350 words. '
         'Seek the strongest evidence for and against the suspected concern. Do not invent a new review or edit the manuscript. '
@@ -100,7 +103,7 @@ def investigate(workspace, output, billing, cutoff, question, block_ids, model='
           'prompt_characters': len(prompt)})
     config = {'paper': str(root), 'output': str(out/'investigation'), 'cache': str(out/'source-cache'),
               'source_state': str(out/'sources'), 'tool_profile': 'domains-v1', 'evidence_handles': True,
-              'tool_limit': 2, 'external_request_limit': 2, 'evidence_mode': 'current', 'literature_cutoff': cutoff,
+              'tool_limit': 2, 'external_request_limit': external_limit, 'evidence_mode': 'current', 'literature_cutoff': cutoff,
               'manuscript_handles': True}
     write(out/'execution/workspace/tool-config.json', config)
     result = model_call(protocol,out/'execution',prompt,SCHEMA,tools=True,label='focused')

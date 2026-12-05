@@ -310,7 +310,7 @@ def with_evidence_handles(schema):
     return result
 
 
-def constrain_manuscript_handles(schema, registry):
+def constrain_manuscript_handles(schema, registry, *, allow_external=True):
     """Restrict manuscript references to the supplied finite registry."""
     result = copy.deepcopy(schema)
     ids = [h.handle_id for h in registry.handles if h.source_kind == 'manuscript']
@@ -336,8 +336,10 @@ def constrain_manuscript_handles(schema, registry):
             properties['manuscript_evidence_handles']['items'] = copy.deepcopy(manuscript)
         if 'source_handle' in properties:
             properties['source_handle'] = copy.deepcopy(external)
+        if not allow_external and 'source_evidence' in properties:
+            properties['source_evidence']['maxItems'] = 0
         if 'evidence_handle' in properties:
-            properties['evidence_handle'] = (copy.deepcopy(manuscript) if coverage else
+            properties['evidence_handle'] = (copy.deepcopy(manuscript) if coverage or not allow_external else
                 {'anyOf':[copy.deepcopy(manuscript),copy.deepcopy(external)]})
         for name, child in properties.items():
             walk(child, coverage or name == 'coverage_checks')

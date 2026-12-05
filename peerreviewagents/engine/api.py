@@ -5,17 +5,19 @@ from pathlib import Path
 from typing import Literal
 
 from .config import get_review_preset, resolved_review_config, review_presets
+from .models import provider_for, reasoning_effort
 
 API_VERSION = 'paper-workbench-core-v1'
 
 
 def capabilities():
     """Advertise supported execution, without starting providers or the UI."""
-    from .models import DEFAULT_MODELS, PROVIDER_MODELS, SUBSCRIPTION_MODELS
+    from .models import DEFAULT_MODELS, OPENROUTER, PROVIDERS, PROVIDER_MODELS, SUBSCRIPTION_MODELS
     return {'api_version': API_VERSION, 'artifact_version': 'paper-workbench-run-v1',
             'workflows': ['manuscript-only', 'independent', 'ensemble'], 'provider': 'codex',
-            'providers': list(PROVIDER_MODELS),
-            'models_by_provider': {name: list(models) for name, models in PROVIDER_MODELS.items()},
+            'providers': list(PROVIDERS),
+            'models_by_provider': {OPENROUTER: [], **{name: list(models) for name, models in PROVIDER_MODELS.items()}},
+            'openrouter_model_format': 'publisher/model',
             'default_models': dict(DEFAULT_MODELS),
             'configuration_version': 'paper-workbench-config-v1',
             'presets': list(review_presets()),
@@ -32,7 +34,7 @@ def capabilities():
                                       'discovery_calls': 0, 'tool_allowance': 2},
             'limitations': ['Manuscript-only mode has no review tools or external access.',
                            'Independent mode includes tools and is not a tool-free baseline.',
-                           'Codex and Claude Code subscription sessions are supported. API keys, other providers and arbitrary models are not.',
+                           'OpenRouter uses OPENROUTER_API_KEY and an explicit model ID. Evidence tools can access live or frozen evidence.',
                            'The provider key names the default Codex transport. Claude models run through Claude Code.',
                            'Claude Code runs are a separate condition and do not reproduce Codex study results.',
                            'Evidence validation establishes provenance, not scientific correctness.']}
@@ -58,7 +60,7 @@ def validate_review(workspace, response, review_id='external-review'):
 class ReviewRequest:
     workspace: Path
     output: Path
-    billing_confirmation: Path
+    billing_confirmation: Path | None
     literature_cutoff: str
     workflow: Literal['manuscript-only', 'independent', 'ensemble'] = 'ensemble'
     model: str = 'gpt-5.6-terra'
@@ -76,8 +78,7 @@ class ReviewRequest:
         from datetime import date
         if self.workflow not in capabilities()['workflows']:
             raise ValueError('Unsupported Paper Workbench workflow')
-        if self.model not in capabilities()['models']:
-            raise ValueError('Unsupported Paper Workbench model. No fallback is permitted.')
+        provider_for(self.model)
         if type(self.reviewers) is not int or not 1 <= self.reviewers <= 16:
             raise ValueError('Reviewer count must be between one and sixteen')
         if type(self.token_budget) is not int or self.token_budget <= 0:
@@ -110,7 +111,7 @@ class SavedDraftSynthesisRequest:
     workspace: Path
     original_output: Path
     output: Path
-    billing_confirmation: Path
+    billing_confirmation: Path | None
     literature_cutoff: str
     source_images: tuple[Path, ...]
     source_packet: Path
@@ -121,8 +122,7 @@ class SavedDraftSynthesisRequest:
 
     def __post_init__(self):
         from datetime import date
-        if self.model not in capabilities()['models']:
-            raise ValueError('Unsupported Paper Workbench model. No fallback is permitted.')
+        provider_for(self.model)
         if self.synthesis_policy != 'ordinary':
             raise ValueError('Saved draft synthesis supports only the ordinary policy')
         if self.evidence_mode not in ('current', 'historical'):
@@ -306,7 +306,8 @@ def review_request_from_preset(name, *, workspace, output, billing_confirmation,
     preset_synthesis = 'ordinary' if preset.synthesis_policy == 'ordinary-synthesis-v1' else 'debate'
     return ReviewRequest(
         workspace=Path(workspace), output=Path(output),
-        billing_confirmation=Path(billing_confirmation), literature_cutoff=literature_cutoff,
+        billing_confirmation=Path(billing_confirmation) if billing_confirmation is not None else None,
+        literature_cutoff=literature_cutoff,
         workflow=preset.workflow, model=preset.model if model is None else model,
         reviewers=preset.reviewers,
         token_budget=preset.token_budget if token_budget is None else token_budget,
@@ -318,9 +319,9 @@ def review_request_from_preset(name, *, workspace, output, billing_confirmation,
 
 @dataclass(frozen=True)
 class StructuredRequest:
-    """One tool-free structured subscription call, suitable for external graders."""
+    """One tool-free structured model call, suitable for external graders."""
     output: Path
-    billing_confirmation: Path
+    billing_confirmation: Path | None
     model: str
     prompt: str
     schema: dict
@@ -329,8 +330,7 @@ class StructuredRequest:
     source_images: tuple[Path, ...] = field(default_factory=tuple)
 
     def __post_init__(self):
-        if self.model not in capabilities()['models']:
-            raise ValueError('Unsupported subscription model. No fallback is permitted.')
+        provider_for(self.model)
         if not isinstance(self.prompt, str) or not self.prompt.strip():
             raise ValueError('A nonempty prompt is required')
         if not isinstance(self.schema, dict) or self.schema.get('type') != 'object':
@@ -343,15 +343,15 @@ class StructuredRequest:
 
 
 def run_structured(request: StructuredRequest):
-    """Use the shared transport with subscription checks, no tools and no retry."""
+    """Use the shared transport with provider checks, no tools and no retry."""
     from .ensemble import _prepare, observed_usage
     from .model_runtime import model_call
-    from .models import provider_for
     from .storage import write
     if not isinstance(request, StructuredRequest):
         raise TypeError('Expected StructuredRequest')
     output = Path(request.output).resolve()
-    protocol = {'provider': provider_for(request.model), 'model': request.model, 'effort': 'medium',
+    provider = provider_for(request.model)
+    protocol = {'provider': provider, 'model': request.model, 'effort': reasoning_effort(provider),
                 'held_out_runs_authorized': False, 'max_calls_per_condition': 1,
                 'observed_token_stop': request.token_budget,
                 'call_timeout_seconds': request.timeout_seconds, 'mode': 'structured',

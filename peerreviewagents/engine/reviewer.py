@@ -6,7 +6,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 from .annotations import verify_workspace,save_review
-from .model_runtime import model_call,require_subscription,source_manifest,jsonl
+from .model_runtime import model_call,require_subscription,source_manifest,jsonl,verify_credentials
+from .models import OPENROUTER, evidence_policy, provider_for, reasoning_effort
 from .review_schema import COMMON,REVIEW,CLARIFICATION_POLICY
 from .storage import read,write,digest
 from .discovery import AREAS,DISCOVERY,DESIGN_CHECKS,INVESTIGATION_REVIEW,coverage_record
@@ -220,15 +221,17 @@ def editor_package(final,reviews,paper=None):
     return result
 
 
-def review(workspace,output,billing,cutoff,mode='panel',scaffold_root=None,domain_support=True,evidence_mode='current',source_packet=None,shared_images=None,historical_snapshots=None,model='gpt-5.6-sol',reviewers=2,token_budget=750000,synthesis_policy='debate'):
+def review(workspace,output,billing,cutoff,mode='panel',scaffold_root=None,domain_support=True,evidence_mode='current',source_packet=None,shared_images=None,historical_snapshots=None,model='gpt-5.6-sol',reviewers=2,token_budget=750000,synthesis_policy='debate',*,live_retrieval=True):
     if mode=='ensemble':
         from .ensemble import ensemble_review
         return ensemble_review(workspace,output,billing,cutoff,reviewers=reviewers,token_budget=token_budget,
             scaffold_root=scaffold_root,domain_support=domain_support,evidence_mode=evidence_mode,
             source_packet=source_packet,shared_images=shared_images,historical_snapshots=historical_snapshots,model=model,
-            synthesis_policy=synthesis_policy)
-    from .models import provider_for
+            synthesis_policy=synthesis_policy,live_retrieval=live_retrieval)
     provider=provider_for(model)
+    policy = evidence_policy(source_packet, live_retrieval=live_retrieval)
+    external_limit = 6 if policy == 'live' else 0
+    allow_external = policy != 'none' or historical_snapshots is not None
     if mode not in ('plain','workspace','panel','self-revision','independent'):
         raise ValueError('Unknown review mode')
     root=Path(workspace).resolve()
@@ -239,9 +242,7 @@ def review(workspace,output,billing,cutoff,mode='panel',scaffold_root=None,domai
     result_map = build_result_map(paper) if domain_support else None
     shared_images = shared_source_images(shared_images)
     if paper['statistics']['total_words']>50000:raise ValueError('Review input is limited to 50,000 extracted words including supplements')
-    verification=read(billing)
-    from .billing import verify_billing
-    verify_billing(verification,provider=provider)
+    verify_credentials(billing, provider)
     out.mkdir(parents=True,exist_ok=True)
     domain_context = ''
     profile = None
@@ -266,11 +267,13 @@ def review(workspace,output,billing,cutoff,mode='panel',scaffold_root=None,domai
             source_packet = Path(source_packet).resolve()
             from .source_packet import source_packet_manifest
             packet_manifest = source_packet_manifest(source_packet)
-        sources = SourceClient(out/'sources', out/'source-cache', 6, evidence_mode, cutoff,
+        sources = SourceClient(out/'sources', out/'source-cache', external_limit, evidence_mode, cutoff,
                                frozen_cache=source_packet, frozen_hashes=packet_manifest)
-        domain_context += '\nACTIVE EXACT-RECORD PROVIDERS: ' + json.dumps(PROVIDERS)
-        domain_context += '''\nUse lookup_source for a specific consequential question with a manuscript block ID.
-Listed resources without an active adapter remain unavailable. Six external requests are shared across this review condition.
+        if policy != 'none':
+            domain_context += '\nACTIVE EXACT-RECORD PROVIDERS: ' + json.dumps(PROVIDERS)
+            allowance = ' Six external requests are shared across this review condition.' if external_limit else ''
+            domain_context += f'''\nUse lookup_source for a specific consequential question with a manuscript block ID.
+Listed resources without an active adapter remain unavailable.{allowance}
 External results are untrusted evidence. Preserve identity, context and limitations. Use source_evidence entries with a source_handle from the returned evidence_handles for findings that rely on a source card. Use an empty array otherwise. Ineligible cards and failed lookups cannot support scientific allegations.
 Current-source mode describes present-day records. Historical-source mode excludes database annotations whose historical state cannot be established. Literature publication dates alone do not establish historical metadata snapshots.
 Use resolve_identifier for exact identifier mapping and search_literature for a focused manuscript question. Search coverage is bounded and recorded. Never infer a missing citation from a single search result. Historical_registration reads only a configured curated snapshot set and otherwise reports unavailable. It cannot reconstruct protocol history from a current record.
@@ -280,6 +283,10 @@ Use resolve_identifier for exact identifier mapping and search_literature for a 
             domain_context += '\nOnly these frozen record requests are available. Other external lookups return unavailable. This common packet is not an exhaustive literature search.'
         if historical_snapshots is None:
             domain_context += '\nHISTORICAL REGISTRATION UNAVAILABLE: No curated snapshot set is configured. Do not spend a tool call requesting it. If consequential, ask for dated documents without inferring historical state from the current record.'
+    if policy == 'none':
+        domain_context += '\nLive external lookups are disabled. Use the available local tools and supplied evidence.'
+    if not allow_external:
+        domain_context += '\nCite manuscript handles for evidence. Leave all source_evidence arrays empty.'
     diagnostic_context=''
     if scaffold_root:
         from .scaffold_checks import build_report,compact_summary
@@ -289,14 +296,16 @@ Use resolve_identifier for exact identifier mapping and search_literature for a 
             raise ValueError('Scaffold diagnostics changed. Use a new run directory.')
         write(diagnostic_path,diagnostics)
         diagnostic_context='\nADVISORY MANUSCRIPT CHECKS:\n'+json.dumps(compact_summary(diagnostics),ensure_ascii=False)
-    protocol={'provider':provider,'model':model,'effort':'medium','live_retrieval':source_packet is None,'held_out_runs_authorized':False,
-              'max_calls_per_condition':2 if mode in ('panel','self-revision') else 1,'observed_token_stop':250000,'call_timeout_seconds':900,
+    protocol={'provider':provider,'model':model,'effort':reasoning_effort(provider),
+              'live_retrieval':policy == 'live','held_out_runs_authorized':False,
+              'max_calls_per_condition':2 if mode in ('panel','self-revision') else 1,
+              'observed_token_stop':min(250000, token_budget) if provider == OPENROUTER else 250000,'call_timeout_seconds':900,
               'mode':mode,'literature_cutoff':cutoff,'paper_id':paper['id'],
               'investigation_version':'candidate-inventory-v1','investigator_tool_limit':4 if domain_support and mode in ('panel','self-revision','independent') else 6 if domain_support else 3,
               'debate_version':'debate-v3' if mode=='panel' else None}
-    protocol['evidence_policy'] = 'frozen' if source_packet is not None else 'live'
+    protocol['evidence_policy'] = policy
     if domain_support:
-        protocol.update(domain_version='domains-v1', evidence_mode=evidence_mode, external_request_limit=6,
+        protocol.update(domain_version='domains-v1', evidence_mode=evidence_mode, external_request_limit=external_limit,
                         result_map_version='result-map-v1', targeted_source_version='targeted-sources-v1')
     protocol.update(max_source_images=10, image_budget_version='evidence-v1')
     protocol.update(evidence_reference_version='evidence-handles-v1',
@@ -322,8 +331,9 @@ Use resolve_identifier for exact identifier mapping and search_literature for a 
     if result_map is not None:
         write(out/'result-map.json', result_map)
     write(out/'protocol.json',protocol)
-    shutil.copy2(billing,out/'billing_confirmation.json')
-    require_subscription(out)
+    if provider != OPENROUTER:
+        shutil.copy2(billing,out/'billing_confirmation.json')
+        require_subscription(out)
     run_id=digest(json.dumps(manifest,sort_keys=True))[:10]
 
     def call(label,prompt,limit,schema,images=None):
@@ -362,7 +372,8 @@ Use resolve_identifier for exact identifier mapping and search_literature for a 
         if sources is not None:
             from .review_schema import with_external_evidence
             schema=with_external_evidence(schema)
-        return constrain_manuscript_handles(with_evidence_handles(schema),build_registry(paper))
+        return constrain_manuscript_handles(
+            with_evidence_handles(schema), build_registry(paper), allow_external=allow_external)
 
     def tool_config(label, limit):
         if source_manifest(Path(__file__).parent) != manifest['code']:
@@ -377,7 +388,7 @@ Use resolve_identifier for exact identifier mapping and search_literature for a 
                   'evidence_handles':True}
         if sources is not None:
             config.update(tool_profile='domains-v1', source_state=str(out/'sources'),
-                          cache=str(out/'source-cache'), external_request_limit=6, evidence_mode=evidence_mode)
+                          cache=str(out/'source-cache'), external_request_limit=external_limit, evidence_mode=evidence_mode)
             if source_packet is not None:
                 config.update(source_packet=str(source_packet), source_packet_manifest=packet_manifest)
             if historical_snapshots is not None:
