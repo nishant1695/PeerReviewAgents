@@ -13,7 +13,7 @@ MODEL_HELP=('Exact model ID. OpenRouter requires publisher/model. Subscription d
             ', '.join(f'{model} for {provider}' for provider,model in DEFAULT_MODELS.items())+'.')
 
 COMMANDS = ('import', 'verify', 'add-review', 'result-map', 'review', 'resume', 'investigate',
-            'confirm-billing', 'report', 'checks')
+            'confirm-billing', 'recommend', 'report', 'checks')
 
 
 def add_model_arguments(parser):
@@ -90,6 +90,10 @@ def add_subcommands(sub):
     p.add_argument('--provider',choices=('claude-code',),required=True)
     p.add_argument('--extra-usage-disabled',action='store_true',required=True,
                    help='Confirm that extra usage is turned off in Claude settings. Valid for 24 hours.')
+    p=sub.add_parser('recommend',help='Add an OpenRouter editorial recommendation to a completed ensemble and write both reports')
+    p.add_argument('run',help='Output folder of a completed OpenRouter ensemble')
+    p.add_argument('--model',help='OpenRouter model for an unsaved recommendation. Defaults to the synthesis model')
+    p.add_argument('--workspace',help='Reviewed workspace. Found from the run when omitted')
     p=sub.add_parser('report',help='Write REVIEW.md and REVIEW.txt from a review run, without model calls')
     p.add_argument('run',help='Output folder of a review run')
     p.add_argument('--workspace',help='Reviewed workspace. Found from the run when omitted')
@@ -152,6 +156,13 @@ def dispatch(parser,args):
         record=claude_billing_record(auth_status(args.provider))
         write(args.output,record)
         print({'output':args.output,'subscription_type':record['subscription_type'],'valid_hours':24})
+    elif args.command=='recommend':
+        from .editorial import recommend
+        from .model_runtime import StudyBlocked
+        try:
+            print(recommend(args.run, model=args.model, workspace=args.workspace))
+        except (OSError, StudyBlocked, ValueError) as error:
+            parser.exit(1, f'Editorial recommendation stopped: {error}\n')
     elif args.command=='report':
         from .run_report import write_reports
         paths=write_reports(args.run,args.workspace,args.output_dir)

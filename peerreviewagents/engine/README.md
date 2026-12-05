@@ -6,7 +6,11 @@ This subpackage is the headless engine that landed in PeerReviewAgents 0.7.0. Th
 
 ## Use
 
-PDF import requires `rustypaper`, Pillow and Poppler. Every command below is available both as `peerreview <command>` and as `python -m peerreviewagents.engine <command>`.
+Follow the [repository installation steps](../../README.md#install) to set up
+Python dependencies and Poppler. Both `peerreview <command>` and
+`python -m peerreviewagents.engine <command>` use the same engine parser. The
+installed `peerreview` command loads `.env`. For OpenRouter with the module
+form, export `OPENROUTER_API_KEY` in your shell first.
 
 ```bash
 peerreview import manuscript.pdf workspace --xml manuscript.xml --supplements supplement-directory
@@ -21,39 +25,84 @@ Import structured findings with `peerreview add-review workspace response.json -
 
 ### OpenRouter
 
-Set `OPENROUTER_API_KEY` in your shell and choose an exact OpenRouter model ID that supports tools and JSON Schema structured output. Choose a vision-capable model for page and figure inspection.
+Put `OPENROUTER_API_KEY` in the repository's `.env` or in your environment. The
+OpenRouter route uses this key for every model call, including synthesis. It
+requires no Codex or Claude Code subscription or billing confirmation. Set
+`MODEL` to an exact OpenRouter ID with tool calling and JSON Schema support.
+Choose a model that accepts images if the review will inspect PDF pages.
 
 ```bash
-peerreview import manuscript.pdf workspace
-peerreview review workspace run-output --provider openrouter \
-  --model publisher/model --literature-cutoff "$(date +%F)"
-peerreview report run-output
+MODEL='publisher/model'
+WORKSPACE='reports/my-review/workspace'
+RUN='reports/my-review/run'
+
+peerreview import '/absolute/path/to/manuscript.pdf' "$WORKSPACE"
+peerreview verify "$WORKSPACE"
+peerreview review "$WORKSPACE" "$RUN" --provider openrouter \
+  --model "$MODEL" --literature-cutoff "$(date +%F)"
+peerreview report "$RUN"
 ```
 
-All model requests, including reviewer and synthesis calls, use the OpenRouter API. This route requires an OpenRouter API key and no subscription login or billing confirmation. Select a fresh output folder for each ensemble run.
+Use a fresh `RUN` folder for each new review. By default the engine runs two
+independent reviewers and a debate synthesis. Set `--reviewers` to change the
+reviewer count. The Python `ReviewRequest` accepts the same model ID with
+`billing_confirmation=None`.
 
-Live evidence lookups are available by default. The engine contacts public sources such as Europe PMC, Crossref, ClinicalTrials.gov and OSF directly through its evidence tools. The configured literature cutoff and request limits apply. Use `--source-packet` to restrict external lookups to saved evidence. Historical registry checks use curated records supplied via `--historical-snapshots`.
+#### Live evidence
 
-The engine records usage from every OpenRouter response. `--token-budget` gates further requests based on observed usage. A request already in progress may spend beyond that threshold. The Python `ReviewRequest` accepts the same model ID with `billing_confirmation=None`.
+Live lookups are enabled by default. Evidence tools can send focused queries
+and exact identifiers directly to Europe PMC, Crossref, ClinicalTrials.gov, OSF,
+and other supported sources. Reviewers and synthesis choose when a lookup is
+relevant. The publication cutoff applies to literature search, and the engine
+enforces request limits. Check each stage's `sources/requests.json` for the live
+requests it made. Use `--source-packet` to restrict lookups to saved records, or
+provide dated registry snapshots with `--historical-snapshots` for historical
+questions.
 
-If an ensemble stops, resume the same run. The command verifies completed
-reviewer drafts against the manuscript, reuses them, runs any unfinished
-stages, and writes both reports. Failed stage files and their usage are
-preserved under `attempts/`.
+#### Resume a review
+
+If an ensemble stops, resume the same run. The command checks and reuses
+completed reviewer drafts, continues unfinished stages, and writes both
+reports. It keeps earlier attempts and their usage under `attempts/`.
 
 ```bash
-peerreview resume run-output
-# Retry synthesis on a different OpenRouter model, with a larger output allowance.
-peerreview resume run-output --synthesis-policy ordinary \
+peerreview resume "$RUN"
+
+# Retry only synthesis when the reviewer drafts are already complete.
+peerreview resume "$RUN" --synthesis-policy ordinary \
   --synthesis-model publisher/model --synthesis-max-output-tokens 32768
 ```
 
-Use `--workspace` if the original workspace moved. Use `--token-budget` to
-change the total observed-token allowance for the run, including prior attempts.
-If a prior request has unresolved usage, resume stops until its usage can be
-established. Resuming a completed run regenerates both reports offline.
-Resuming an earlier run keeps its recorded evidence policy. Start a fresh run to
-enable live lookups for a review originally run with live evidence disabled.
+Use `--workspace` if the original workspace moved. Resume keeps the run's
+original evidence policy. Start a fresh run to enable live lookups for a review
+that began with live evidence disabled.
+
+- **HTTP 429** means OpenRouter rate-limited the request. Wait for the limit to
+  reset and resume. If only synthesis remains, you can select another compatible
+  OpenRouter model with `--synthesis-model`.
+- **Synthesis output ended with `length`.** Raise
+  `--synthesis-max-output-tokens` within the model's output limits.
+- **The run reached its token ceiling.** Use `--token-budget` on `resume` to
+  set a larger total allowance if intended. The allowance counts earlier
+  attempts and gates new requests based on observed usage. An in-flight
+  request can carry the total past the threshold. Unresolved usage blocks resume.
+
+#### Editorial recommendation and reports
+
+`peerreview report "$RUN"` writes `REVIEW.md` and `REVIEW.txt` locally from a
+saved run. OpenRouter ensemble synthesis includes an editorial recommendation
+and rationale in both reports. The verdict is Accept, Minor revision, Major
+revision, or Reject.
+
+For an earlier completed OpenRouter ensemble, run
+`peerreview recommend "$RUN"` to add the verdict from the saved synthesis and
+refresh both reports. This uses a single OpenRouter request when a verdict
+needs to be generated. It defaults to the synthesis model. Pass
+`--model publisher/model` to choose a different OpenRouter model. The saved
+recommendation can be exported offline with `peerreview report "$RUN"`.
+
+Check the run status when exporting an interrupted review. Resuming a completed
+run also regenerates both reports offline.
 
 ### Subscription providers
 
@@ -67,7 +116,7 @@ peerreview review workspace run-output --mode panel --literature-cutoff 2026-01-
 
 This command performs model inference. The billing confirmation must come from a current account check, record `no_paid_credits_verified: true`, and contain a Unix `checked_at` timestamp less than 24 hours old. The runner also requires an active ChatGPT subscription login. Claude models instead require a Claude Code subscription login and a record from `peerreview confirm-billing`. Do not fabricate this confirmation or use it to enable paid usage.
 
-After a run, `peerreview report run-output` writes `REVIEW.md` and `REVIEW.txt` to the run folder. Both contain the run details, the final review and, for ensemble runs, each independent reviewer. The command reads the saved JSON and makes no model calls. It also works on a blocked or stopped run and reports what was saved.
+Use `peerreview report run-output` to [export both reports](#editorial-recommendation-and-reports).
 
 The first reviewer receives the full extracted text and at most three tool calls. Workspace and panel modes ask it to consider claims, comparators, measurement, interventions, replication, and internal consistency before selecting up to three uncertainties for investigation. The final response includes a short coverage record with exact source quotations. Areas can remain unresolved or be inapplicable. The record replaces the mandatory note-saving tool call. It is model-reported coverage, not proof of a complete review.
 

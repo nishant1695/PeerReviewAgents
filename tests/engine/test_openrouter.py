@@ -20,6 +20,7 @@ from peerreviewagents.engine.storage import digest, read, write
 
 MODEL = 'publisher/review-model'
 KEY = 'test-openrouter-key'
+RECOMMENDATION = {'verdict': 'minor_revision', 'rationale': 'The findings require a localized clarification.'}
 
 
 def mocked_api(monkeypatch, handler):
@@ -106,6 +107,7 @@ def test_openrouter_review_renders_a_pdf_and_runs_synthesis(monkeypatch, tmp_pat
                                        'tool': 'view_page', 'outcome': 'unresolved',
                                        'interpretation': 'Page one leaves the procedure unclear.'}])
         else:
+            value['editorial_recommendation'] = RECOMMENDATION
             value.update(new_candidates=[], decisions=[{
                 'issue_id': 'r1-issue-1', 'scientific_status': 'supported_clarification',
                 'presentation': 'primary', 'strongest_criticism': 'Clarify the procedure.',
@@ -136,8 +138,12 @@ def test_openrouter_review_renders_a_pdf_and_runs_synthesis(monkeypatch, tmp_pat
     assert read(run / 'protocol.json')['evidence_policy'] == 'live'
     assert read(run / 'debate/synthesis-validation.json')['valid']
     assert read(run / 'editor-package.json')['findings'][0]['placement'] == 'anchored'
+    assert read(run / 'editor-package.json')['editorial_recommendation'] == RECOMMENDATION
     assert 'Clarify the measurement procedure.' in (run / 'REVIEW.md').read_text()
-    assert (run / 'REVIEW.txt').is_file()
+    for suffix in ('md', 'txt'):
+        report = (run / f'REVIEW.{suffix}').read_text()
+        assert report.count('Editorial recommendation') == 1
+        assert 'Minor revision' in report and RECOMMENDATION['rationale'] in report
     assert observed_usage(run) == {'calls': 2, 'receipts': 2, 'observed_tokens': 138, 'unknown': False}
     assert not list(run.rglob('billing_confirmation.json'))
     assert all(KEY not in path.read_text() for path in run.rglob('*.json'))
@@ -215,6 +221,7 @@ def test_openrouter_ensemble_uses_live_sources_and_preserves_repeat_retrievals(m
                    'manuscript_evidence_handles': [handle]}
         value = {'summary': 'Evidence review', 'findings': [finding] if stage != 'reviewer-2' else [], 'limitations': []}
         if synthesis:
+            value['editorial_recommendation'] = RECOMMENDATION
             value.update(new_candidates=[], decisions=[{
                 'issue_id': 'r1-issue-1', 'scientific_status': 'supported_clarification', 'presentation': 'primary',
                 'strongest_criticism': 'The sample unit is unclear.', 'strongest_author_defense': 'A count is given.',
@@ -330,6 +337,7 @@ def test_resume_only_runs_unfinished_openrouter_stages(monkeypatch, tmp_path, fa
         if stage.startswith('reviewer-'):
             value.update(investigation_summary='Manuscript checked.', discarded_hypotheses=[], tool_checks=[])
         else:
+            value['editorial_recommendation'] = RECOMMENDATION
             value.update(new_candidates=[], decisions=[{
                 'issue_id': f'r{index}-issue-1', 'scientific_status': 'supported_clarification',
                 'presentation': 'primary' if index == 1 else 'supporting',
@@ -392,3 +400,63 @@ def test_resume_only_runs_unfinished_openrouter_stages(monkeypatch, tmp_path, fa
     main(['resume', str(run)])
     assert report.read_bytes() == original_report
     assert len(requests) == calls_before
+
+
+def test_recommend_backfills_a_completed_run_and_exports_without_repeating_inference(monkeypatch, tmp_path):
+    run = tmp_path / 'run'
+    synthesis = run / 'ordinary-synthesis'
+    model = 'publisher/editor'
+    package = {'summary': 'The unit of analysis requires clarification.', 'synthesis_policy': 'ordinary',
+               'findings': [{'title': 'Clarify the unit', 'comment': 'Specify the sample unit.', 'severity': 'minor'}]}
+    write(run / 'protocol.json', {'provider': 'openrouter', 'mode': 'ensemble', 'model': MODEL})
+    write(run / 'progress.json', {'status': 'complete'})
+    write(run / 'editor-package.json', package)
+    write(synthesis / 'editor-package.json', package)
+    write(synthesis / 'synthesis-validation.json', {'valid': True})
+    write(synthesis / 'protocol.json', {'model': model})
+    original = (run / 'editor-package.json').read_bytes()
+    calls = []
+
+    def respond(request):
+        assert str(request.url) == openrouter.ENDPOINT
+        assert request.headers['authorization'] == 'Bearer ' + KEY
+        payload = json.loads(request.content)
+        assert payload['model'] == model and 'tools' not in payload
+        assert 'Specify the sample unit.' in json.dumps(payload['messages'])
+        schema = payload['response_format']['json_schema']['schema']
+        assert schema['properties']['verdict']['enum'] == ['accept', 'minor_revision', 'major_revision', 'reject']
+        calls.append(payload)
+        if len(calls) == 1:
+            return httpx.Response(429)
+        if len(calls) == 2:
+            return completion({'role': 'assistant', 'content': '{"verdict":"minor_revision","rationale":"A"}'}, model=model)
+        return completion({'role': 'assistant', 'content': json.dumps(RECOMMENDATION)}, model=model)
+
+    mocked_api(monkeypatch, respond)
+    main(['report', str(run)])
+    assert 'Editorial recommendation' not in (run / 'REVIEW.md').read_text()
+    with pytest.raises(SystemExit):
+        main(['recommend', str(run)])
+    assert not (run / 'editorial-recommendation.json').exists()
+    with pytest.raises(SystemExit):
+        main(['recommend', str(run)])
+    assert not (run / 'editorial-recommendation.json').exists()
+    main(['recommend', str(run)])
+    saved = read(run / 'editorial-recommendation.json')
+    assert saved['model'] == model and saved['recommendation'] == RECOMMENDATION
+    assert saved['synthesis_sha256'] == digest(original)
+    assert (run / 'editor-package.json').read_bytes() == original
+    monkeypatch.delenv('OPENROUTER_API_KEY')
+    main(['recommend', str(run)])
+    main(['report', str(run)])
+    assert len(calls) == 3
+    for suffix in ('md', 'txt'):
+        report = (run / f'REVIEW.{suffix}').read_text()
+        assert 'Minor revision' in report and RECOMMENDATION['rationale'] in report
+
+    write(run / 'editor-package.json', {**package, 'summary': 'Changed after recommendation.'})
+    main(['report', str(run)])
+    assert 'Editorial recommendation' not in (run / 'REVIEW.md').read_text()
+    with pytest.raises(SystemExit):
+        main(['recommend', str(run)])
+    assert len(calls) == 3

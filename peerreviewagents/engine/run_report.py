@@ -76,8 +76,12 @@ def _finding(number, finding):
     return blocks
 
 
-def _review(heading, review):
+def _review(heading, review, recommendation=None):
     blocks = [('heading2', heading)]
+    if recommendation:
+        from .editorial import VERDICTS
+        blocks += [('labeled', 'Editorial recommendation', VERDICTS[recommendation['verdict']]),
+                   ('paragraph', recommendation['rationale'])]
     if review.get('summary'):
         blocks.append(('paragraph', review['summary']))
     if review.get('investigation_summary'):
@@ -140,7 +144,11 @@ def report_blocks(run, workspace=None):
     if progress.get('error') and progress.get('status') != 'complete':
         blocks.append(('labeled', 'Run error', progress['error']))
     heading = 'Final review (synthesis)' if protocol.get('mode') == 'ensemble' or reviewers or synthesis else 'Review'
-    blocks += _review(heading, final) if final else [('heading2', heading), ('paragraph', 'No final review was produced.')]
+    if final:
+        from .editorial import saved_recommendation
+        blocks += _review(heading, final, saved_recommendation(run, final))
+    else:
+        blocks += [('heading2', heading), ('paragraph', 'No final review was produced.')]
     for number, review in reviewers:
         blocks += _review(f'Reviewer {number} (independent)', review)
     return blocks

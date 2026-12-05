@@ -190,7 +190,10 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
             with_evidence_handles(schema), build_registry(paper), allow_external=allow_external)
         schema=constrain_ledger_identifiers(schema,ledger)
         if protocol['provider'] == OPENROUTER:
+            from .editorial import INSTRUCTION as EDITORIAL_INSTRUCTION, SCHEMA as EDITORIAL_SCHEMA
             schema = constrain_component_destinations(schema)
+            schema['properties']['editorial_recommendation'] = EDITORIAL_SCHEMA
+            schema['required'].append('editorial_recommendation')
         card_context=[{**c,'evidence_handles':[h.model_record() for h in source_card_handles(c)]} for c in cards.values()]
         prompt_builder = ensemble_prompt if synthesis_policy == 'debate' else ordinary_synthesis_prompt
         prompt=prompt_builder(paper,handle_manuscript(paper),ledger,source_cards=card_context if sources else None)
@@ -199,6 +202,7 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
             prompt += ('\nWrite final findings before assigning component destinations. Copy a short exact '
                        'substring from the actual final comment for each preserved component. Number findings '
                        'from 1. Use 0 and an empty quotation for deferred or resolved components.')
+            prompt += '\nComplete editorial_recommendation after deciding the final findings.\n' + EDITORIAL_INSTRUCTION
         prompt+='\nEach reviewer may supply up to ten candidates. The pooled ledger can exceed ten. Decide every supplied issue.\n'+HANDLE_INSTRUCTION
         if not allow_external:
             prompt += '\nCite manuscript handles for evidence. Leave all source_evidence arrays empty.'

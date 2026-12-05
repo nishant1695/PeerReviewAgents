@@ -3,56 +3,80 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21781895.svg)](https://doi.org/10.5281/zenodo.21781895)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A multi-agent LLM **peer-review** framework that produces an **accept, minor
-revision, major revision, or reject** recommendation for a manuscript. The
-default combines five specialist reviews, two factual audits, a two-round
-parallel advocate and skeptic debate with a synthesized record, and a final
-editorial decision. Every stage leaves
-an inspectable Markdown artifact.
+A multi-agent peer review framework for scientific manuscripts. This checkout uses
+the **v0.7.0 evidence-linked review engine** with OpenRouter support.
 
-## 0.7.0: the evidence-linked engine
+## Evidence-linked review in v0.7.0
 
-0.7.0 ships a new engine, `peerreviewagents.engine`. It imports a manuscript
-into immutable source blocks with evidence handles, runs independent reviewers
-against bounded manuscript and literature tools, synthesizes their findings
-through an audited debate, and validates every quote and location before a
-finding reaches the editor package. It runs on a Codex or Claude Code
-subscription or with an OpenRouter API key. Reports are rendered from saved
-JSON without any further inference.
+The engine imports a PDF into a verified workspace, runs two independent
+reviewers by default, and synthesizes their findings. It checks evidence
+references and tracks each reviewer concern through synthesis. The two reports
+contain the final synthesis and the independent reviews. OpenRouter ensembles
+also include a final editorial recommendation and rationale.
 
-The LangGraph panel described in the rest of this README is **legacy**. It
-still works, unchanged, as `peerreview <manuscript>` or
-`peerreview legacy-panel <manuscript>`, and the journal profiles, revision
-auditors and research adapters it uses are untouched. New work should use the
-engine commands: `peerreview --help` lists them, and
-[`peerreviewagents/engine/README.md`](peerreviewagents/engine/README.md)
-documents them in full.
+### Install
 
-One review on a Claude Code subscription, with no API key:
+Use Python 3.10 through 3.13 and install Poppler for PDF text extraction and
+page rendering. On macOS with Homebrew, run `brew install poppler`. On
+Debian or Ubuntu, install `poppler-utils`. Make sure `pdftotext` and `pdftoppm`
+are on your `PATH`.
 
 ```bash
-# 1. Sign in to the claude CLI, turn extra usage off in Claude settings, and
-#    record that the subscription cannot buy paid usage (valid 24 hours).
-peerreview confirm-billing billing.json --provider claude-code --extra-usage-disabled
-
-# 2. Import the PDF into a verified workspace of source blocks.
-peerreview import manuscript.pdf workspace
-
-# 3. Review it. --literature-cutoff bounds what published work is eligible.
-peerreview review workspace run-output \
-    --provider claude-code \
-    --billing-confirmation billing.json \
-    --literature-cutoff 2026-01-05
-
-# 4. Write REVIEW.md and REVIEW.txt from the saved run. No model calls.
-peerreview report run-output
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
 ```
 
-The headless API for embedding the engine is `peerreviewagents.engine.api`.
-To run the evidence-linked engine with an OpenRouter API key, see the
-[OpenRouter command](peerreviewagents/engine/README.md#openrouter).
+Run the install command from the repository root. It installs RustyPaper,
+Pillow, and the OpenRouter client dependencies from `pyproject.toml`.
 
-## Pipeline
+### Run a PDF with OpenRouter
+
+Set `OPENROUTER_API_KEY=your_key_here` in the repository's local `.env`.
+Use [`.env.example`](.env.example) as a template if you are setting up a new
+file. The installed `peerreview` command loads `.env`. Git ignores the key
+file and the generated files under `reports/`.
+
+Replace `publisher/model` with an exact OpenRouter model ID that supports tool
+calling and JSON Schema structured output. Choose a model that accepts images
+for PDF page or figure inspection. [OpenRouter model catalog](https://openrouter.ai/models)
+
+```bash
+MODEL='publisher/model'
+PDF='/absolute/path/to/manuscript.pdf'
+WORKSPACE='reports/my-review/workspace'
+RUN='reports/my-review/run'
+
+peerreview import "$PDF" "$WORKSPACE"
+peerreview verify "$WORKSPACE"
+peerreview review "$WORKSPACE" "$RUN" --provider openrouter \
+  --model "$MODEL" --literature-cutoff "$(date +%F)"
+peerreview report "$RUN"
+```
+
+Use a fresh run folder for a new review. All model calls go through OpenRouter
+with your API key. Live evidence tools use public services such as Europe PMC,
+Crossref, ClinicalTrials.gov, and OSF directly when reviewers request a lookup.
+The literature cutoff bounds eligible search results.
+
+`peerreview report` writes `REVIEW.md` and `REVIEW.txt` from the saved run
+without making model calls. Use `peerreview recommend "$RUN"` to add a
+recommendation to a completed OpenRouter ensemble saved before this feature.
+If an OpenRouter ensemble stops, run
+`peerreview resume "$RUN"` to reuse verified reviewer drafts and continue the
+unfinished stages. See the [engine guide](peerreviewagents/engine/README.md#openrouter)
+for frozen evidence, synthesis retries, and report details. The guide also
+covers [subscription providers](peerreviewagents/engine/README.md#subscription-providers)
+and the [headless API](peerreviewagents/engine/README.md#headless-api).
+
+## Legacy LangGraph panel
+
+The sections below describe the legacy panel. Run it with
+`peerreview legacy-panel <manuscript>` or `peerreview <manuscript>`. For the
+v0.7.0 workflow, use the `import`, `review`, `resume`, and `report` commands
+above.
+
+### Pipeline
 
 ```text
 local ingest and conversion gate
@@ -89,7 +113,7 @@ scope, standards, and submission limits are threaded into the reviewer,
 debate-synthesizer, editor, and Journal Scout prompts. See
 [Target journal](#target-journal).
 
-## Providers
+### Providers
 
 Seven are wired up. Pick one with `--provider` or the `provider` TOML key.
 
@@ -125,7 +149,7 @@ Each provider declares its preferred structured-output method and whether it
 honors `cache_control: ephemeral` markers; the agent layer reads these flags
 rather than branching on the provider name directly.
 
-## Agent roster
+### Agent roster
 
 The default model routing is deliberately graded:
 
@@ -157,7 +181,7 @@ vendor-routing dispatcher picks the configured vendor per category and falls
 through to the next on rate-limit. The routing pattern mirrors TradingAgents'
 `dataflows/interface.py`.
 
-### Scores
+#### Scores
 
 Each reviewer returns a 1 to 5 score and a 1 to 5 confidence. Scores are
 advisory metadata, not independent votes. The debate ranges over the full
@@ -173,7 +197,7 @@ statistical claims to evaluate and then scored the paper 5/5. The schema
 rejects a null with no reason, so "nothing to judge" cannot stand in for a hard
 call on work that is thin or missing something it should have.
 
-## What a run costs
+### What a run costs
 
 Cost depends on manuscript length and provider pricing. The default uses Haiku
 for the parallel fan-out, Sonnet for the debate and its synthesis, and Opus only for the
@@ -190,37 +214,19 @@ Two levers, both real:
 Every run writes its own per-agent spend to `usage.md`, so the second run can
 be costed from a breakdown instead of a guess.
 
-## Install
+### Optional extras
 
-You need a virtual environment. Current Linux distributions and Homebrew Python
-refuse a bare `pip install` into the system interpreter (PEP 668), so the first
-line is not optional.
+Activate the virtual environment from [Install](#install) first.
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -e .
-
-# Optional extra (live arXiv lookups for the Novelty / Literature reviewers):
-pip install -e '.[research]'
+# Legacy research adapters such as arXiv
+python -m pip install -e '.[research]'
 
 # MCP server and Claude Code or Codex plugin support
-pip install -e '.[mcp]'
+python -m pip install -e '.[mcp]'
 ```
 
-Or with [uv](https://docs.astral.sh/uv/), which is what CI and the Dockerfile
-use:
-
-```bash
-uv venv && source .venv/bin/activate
-uv pip install -e '.[research]'
-```
-
-Base deps include `rustypaper` (PDF → Markdown), `langchain-openai`, and
-`langchain-anthropic`.
-No system dependencies; no `Pillow`; no OCR; no external paid
-services beyond your chosen LLM provider.
-
-## Local coding agent plugins
+### Local coding agent plugins
 
 This repository packages local integrations for Claude Code, Codex, Factory
 Droid, and Pi. For Claude Code or Claude Desktop's Code tab, install and sign
@@ -260,7 +266,7 @@ See [Local agent integrations](docs/INTEGRATIONS.md) for clean installation,
 upgrade, uninstall, Factory Droid, Pi, generic MCP, security, and the tested
 compatibility matrix.
 
-## Manuscript ingest
+### Manuscript ingest
 
 PDFs are converted to Markdown by [rustypaper][rustypaper], which keeps headings,
 tables and display mathematics, and reads a two-column page in reading order.
@@ -313,10 +319,10 @@ only ingest knob: there is no backend to choose.
 
 [rustypaper]: https://github.com/pgarrett-scripps/rustypaper
 
-## API keys
+### API keys
 
-Set one of the following in your shell or a `.env` file at the repo root,
-matching your `--provider` choice:
+For the legacy panel, set the key for your chosen `--provider` in your shell or
+the repository's `.env` file.
 
 ```bash
 # Default graded panel
@@ -332,7 +338,7 @@ export OPENAI_API_KEY=...
 PDF ingest needs no API key. Image-only / scanned PDFs aren't supported: convert
 them to text or Markdown first.
 
-## Usage
+### Usage
 
 ```bash
 # Textual TUI
@@ -370,7 +376,7 @@ auditor is the one checking whether every method is actually described.
 and the citation-integrity auditor, and makes the research router refuse: use
 it when a run has to be reproducible or provably leakage-free.
 
-### Web UI
+#### Web UI
 
 `peerreview serve` boots a FastAPI app that lets you upload a manuscript through
 the browser and watch the pipeline run as a 2D sprite room: one desk per
@@ -388,7 +394,7 @@ from `GET /journals`), article type, strictness, the desk-screen toggle,
 and an optional supplementary-information file. Revision rounds are
 CLI-only.
 
-### Target journal
+#### Target journal
 
 Profiles in [`peerreviewagents/journals/`](peerreviewagents/journals/) (one `.toml` per venue) describe a
 journal's scope, audience, impact factor, submission limits, and author/reviewer
@@ -417,7 +423,7 @@ your own and pointing `journals_dir` / `PEERREVIEW_JOURNALS_DIR` at it. A
 valid slugs. See [`peerreviewagents/journals/README.md`](peerreviewagents/journals/README.md)
 for the schema and details.
 
-### Review strictness
+#### Review strictness
 
 A 1–5 dial controls how easy or harsh the panel is. The level renders to a
 directive injected into the **reviewer**, **debate-synthesizer**, and **editor**
@@ -441,7 +447,7 @@ Set it with `--strictness <1-5>`, the `review_strictness` (or `strictness`)
 TOML key, `PEERREVIEW_STRICTNESS`, or the web form's slider. The chosen level
 is recorded in `summary.md`.
 
-### Article type
+#### Article type
 
 Tell the panel what *kind* of submission it's reviewing. The taxonomy is
 venue-general: `article`, `letter`, `communication`, `perspective`, `review`,
@@ -462,7 +468,7 @@ Set it with `--article-type <key>`, the `article_type` TOML key,
 `PEERREVIEW_ARTICLE_TYPE`, or the web form. Default is unset (no manuscript-type
 framing); the chosen type is recorded in `summary.md`.
 
-### Desk screen (optional triage gate)
+#### Desk screen (optional triage gate)
 
 Real editorial flows screen submissions *before* assigning reviewers. Enabling
 the desk screen adds a triage node that runs once, ahead of the panel, and can
@@ -480,7 +486,7 @@ Enable it with `--desk-screen`, the `desk_screen` TOML key,
 `PEERREVIEW_DESK_SCREEN`, or the web form's checkbox. A desk reject writes
 `desk_screen.md` + a `decision_letter.md`, and `summary.md` records the outcome.
 
-### Revision rounds (second and third pass)
+#### Revision rounds (second and third pass)
 
 Real review is iterative. Point a run at a previous round and it re-reviews
 the revised draft as a revision instead of a fresh submission:
@@ -555,7 +561,7 @@ not contain is demoted. Panel scores are deliberately *not* asserted stable
 between rounds — a blind panel resamples, and pretending otherwise would
 encode a determinism the pipeline does not have.
 
-#### Author response letters
+##### Author response letters
 
 `--author-statement` accepts the **real authors'** reply. It exists so a
 scientist can correct a review that is genuinely wrong. It is also the one
@@ -581,7 +587,7 @@ as untrusted:
 That ordering is enforced by the graph, not by a prompt: the reviewers' only
 inbound edge comes from the verifier.
 
-### No prompt-injection screening
+#### No prompt-injection screening
 
 There is none, deliberately, and it is worth saying plainly because the
 threat is real: authors have been caught hiding instructions to AI reviewers
@@ -605,7 +611,7 @@ as verified pointers to manuscript passages. Its prose has no route to the
 panel whatever it says. Nothing equivalent guards the manuscript body: it is
 read as prose, and a payload in it will be read as prose.
 
-### As a library
+#### As a library
 
 ```python
 from peerreviewagents.graph.review_graph import PeerReviewGraph
@@ -619,7 +625,7 @@ print(state["journal_recommendations"])
 write_reports(state)
 ```
 
-## Configuration
+### Configuration
 
 See [`peerreviewagents/default_config.py`](peerreviewagents/default_config.py):
 every key is documented there, and that file is the reference. TOML, environment
@@ -641,7 +647,7 @@ The keys, by group:
 
 `peerreview.toml.example` is an annotated template covering the common ones.
 
-## Output
+### Output
 
 Each run writes to `reports/<timestamp>-<slug>/`:
 
@@ -659,11 +665,12 @@ Each run writes to `reports/<timestamp>-<slug>/`:
 ## Tests
 
 ```bash
-just test                    # uv run pytest tests/ -q
-pytest tests/ -q             # runs the full pipeline with a fake LLM, no API keys needed
+python -m pip install -e '.[dev,mcp,research,web-test]'
+python -m pytest tests/engine -q  # Evidence-linked engine
+python -m pytest tests/ -q       # Full suite
 ```
 
-The test suite covers ingest, structured-output round-trip +
+The test suite runs with mocked model calls. It covers ingest, structured-output round-trip +
 retry fallback, provider factories, research-vendor routing with rate-limit
 fallback, journal profile loading + context-block injection, revision rounds
 and corrections (including the adversarial suite that resubmits an unchanged
@@ -686,8 +693,8 @@ and the end-to-end web pipeline (uploading → running
 
 ## Docker
 
-The web UI ships as a container. `docker compose` is the recommended path: it
-wires up the bind mounts for reports, uploads, and the manuscript cache:
+The legacy web UI ships as a container. Docker Compose connects the bind
+mounts for reports, uploads, and the manuscript cache.
 
 ```bash
 cp .env.example .env                    # API keys + HOST_UID/HOST_GID
@@ -708,9 +715,9 @@ docker run -p 8765:8765 --env-file .env peerreviewagents
 
 `HOST_UID`/`HOST_GID` in `.env` matter: the container runs as a non-root user
 and writes into bind-mounted host directories, so the ids have to match yours
-or the writes fail with permission errors. The image builds from the committed
-`uv.lock`, so an image built today installs the same versions as one built in
-six months.
+or the writes fail with permission errors. The Docker build uses the committed
+`uv.lock`, which still records v0.5.1. For the v0.7.0 evidence-linked workflow,
+use the [editable installation](#install).
 
 ## Paper
 
