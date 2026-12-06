@@ -151,11 +151,16 @@ def dispatch(parser,args):
         from .reviewer import review
         if args.mode!='ensemble' and (args.reviewers!=2 or args.token_budget!=750000 or args.specialist_panel or args.synthesis_model is not None):
             parser.error('--reviewers, --specialist-panel, --synthesis-model and --token-budget apply only to ensemble mode')
-        print(review(args.workspace,args.output,args.billing_confirmation,args.literature_cutoff,args.mode,args.scaffold_root,
+        result=review(args.workspace,args.output,args.billing_confirmation,args.literature_cutoff,args.mode,args.scaffold_root,
                      domain_support=not args.legacy_tools,evidence_mode=args.evidence_mode,source_packet=args.source_packet,
                      historical_snapshots=args.historical_snapshots,model=args.model,reviewers=args.reviewers,
                      token_budget=args.token_budget,shared_images=args.source_image,
-                     specialist_panel=args.specialist_panel,synthesis_model=args.synthesis_model))
+                     specialist_panel=args.specialist_panel,synthesis_model=args.synthesis_model)
+        if args.mode=='ensemble' and provider_for(args.model)==OPENROUTER and result.get('status')=='complete':
+            from .run_report import write_reports
+            paths=write_reports(args.output,args.workspace)
+            result={**result,'reports':{kind:str(path) for kind,path in paths.items()}}
+        print(result)
     elif args.command=='resume':
         from .model_runtime import StudyBlocked
         from .resume import resume_ensemble

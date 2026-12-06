@@ -18,6 +18,7 @@ NEW_FINDING['required'].append('source_evidence')
 SECONDARY_FINDING = copy.deepcopy(NEW_FINDING)
 SECONDARY_FINDING['properties']['replacement'] = {'type': 'string', 'enum': ['']}
 SECONDARY_FINDING_OR_NULL = {'anyOf': [copy.deepcopy(SECONDARY_FINDING), {'type': 'null'}]}
+UNEXPECTED_SECONDARY_FINDING = 'Only retained secondary concerns may have adjudicated wording'
 NEW_COMPONENT = copy.deepcopy(DEBATE_REVISION['properties']['decisions']['items']['properties']['components']['items'])
 NEW_COMPONENT['properties'].pop('component_id')
 NEW_COMPONENT['required'].remove('component_id')
@@ -70,18 +71,25 @@ def constrain_component_destinations(schema):
     return result
 
 
-def withhold_secondary_replacements(response):
-    """Retain author-facing comments while withholding optional secondary edits."""
+def guard_secondary_findings(response, *, withhold_replacements=False):
+    """Keep merged concerns in the main findings and record withheld secondary content."""
     guarded = copy.deepcopy(response)
-    decisions = [(d['issue_id'], d) for d in guarded['decisions']]
-    decisions.extend((c['issue_id'], c['decision']) for c in guarded.get('new_candidates', []))
-    withheld = []
-    for issue_id, decision in decisions:
+    decisions = [(d['issue_id'], d, d.get('components', [])) for d in guarded['decisions']]
+    decisions.extend((c['issue_id'], c['decision'], [c['decision']['component']])
+                     for c in guarded.get('new_candidates', []))
+    replacements, merged = [], []
+    for issue_id, decision, components in decisions:
         finding = decision.get('secondary_finding')
-        if isinstance(finding, dict) and finding.get('replacement'):
+        if (finding is not None and decision.get('presentation') == 'merged'
+                and any(isinstance(component, dict) and component.get('treatment') == 'preserved'
+                        for component in components)):
+            decision['secondary_finding'] = None
+            merged.append(issue_id)
+        elif withhold_replacements and isinstance(finding, dict) and finding.get('replacement'):
             finding['replacement'] = ''
-            withheld.append(issue_id)
-    return guarded, withheld
+            replacements.append(issue_id)
+    return guarded, {'secondary_replacements_withheld': replacements,
+                     'merged_secondary_findings_withheld': merged}
 
 
 def _identifier_choice(values):
@@ -309,7 +317,7 @@ def adjudicated_secondary(value, ledger, paper, source_cards=None):
                 raise ValueError(str(error) + ' [issue_id=' + str(decision.get('issue_id')) + ']') from None
             result.append({'issue_id': decision['issue_id'], 'finding': copy.deepcopy(finding)})
         elif finding is not None:
-            raise ValueError('Only retained secondary concerns may have adjudicated wording')
+            raise ValueError(UNEXPECTED_SECONDARY_FINDING)
     return result
 
 

@@ -222,10 +222,10 @@ def run_openrouter(key, protocol, work, prompt, schema, tools, images, token_bud
             if isinstance(value, dict) and validator.is_valid(value):
                 return value
             if isinstance(value, dict) and protocol.get('synthesis_preflight'):
-                from .ensemble_debate import withhold_secondary_replacements
+                from .ensemble_debate import guard_secondary_findings
                 from .ensemble_references import _repair_quotes
                 try:
-                    guarded, _ = withhold_secondary_replacements(value)
+                    guarded, _ = guard_secondary_findings(value, withhold_replacements=True)
                     guarded, _ = _repair_quotes(guarded)
                 except (KeyError, TypeError, AttributeError):
                     pass

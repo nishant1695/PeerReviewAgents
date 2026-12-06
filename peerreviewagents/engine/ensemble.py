@@ -111,14 +111,10 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
                    source_packet=None,historical_snapshots=None,evidence_memos=(),
                    synthesis_policy='debate',reused_drafts=False,max_output_tokens=None,live_retrieval=True):
     """Shared debate implementation for fresh discovery and explicitly recorded reused drafts."""
-    from .ensemble_debate import (ensemble_schema, ensemble_prompt, ordinary_synthesis_prompt, augment_ledger,
-                                  normalize_new_decisions, adjudicated_secondary,
-                                  audit_only_secondary, attach_adjudicated_secondary,
-                                  constrain_ledger_identifiers, constrain_component_destinations,
-                                  withhold_secondary_replacements)
+    from .ensemble_debate import (ensemble_schema, ensemble_prompt, ordinary_synthesis_prompt,
+                                  constrain_ledger_identifiers, constrain_component_destinations)
     from .reviewer import handle_manuscript,HANDLE_INSTRUCTION
-    from .synthesis_validation import (INSTRUCTION, VERSION, destination_diagnostics, preflight_receipts,
-                                       component_contract, component_diagnostics, validate_draft)
+    from .synthesis_validation import INSTRUCTION, VERSION, component_contract
     root,out=Path(workspace).resolve(),Path(out).resolve()
     if synthesis_policy not in ('debate', 'ordinary'):
         raise ValueError('Synthesis policy must be debate or ordinary')
@@ -226,62 +222,83 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
             'images':{str(p):digest(p.read_bytes()) for p in image_paths},
             'synthesis_policy':synthesis_policy,'synthesis_tool_limit':2})
         raw=model_call(protocol,out/'execution',prompt,schema,tools=True,label='ensemble-'+stage,images=image_paths)
-        write(out/'responses'/(stage+'-model.json'),raw)
-        withheld = []
-        if protocol['provider'] == OPENROUTER:
-            raw, withheld = withhold_secondary_replacements(raw)
-            if withheld:
-                write(out/'responses'/(stage+'-guarded-model.json'), raw)
-        hydrated=hydrate_response(raw,build_registry(paper,sources.cards() if sources else []))
-        final={**normalize_new_decisions(hydrated['response']),'evidence_handle_audit':hydrated['audit']}
-        write(out/'responses'/(stage+'.json'),final)
-        if sources:final=bind_sources(final,sources.cards())
-        # Apply the existing edit guard to novel candidates before they become reusable inventory.
-        for i,candidate in enumerate(final.get('new_candidates',[]),1):
-            checked=normalize_review(paper,{'summary':'New candidate','findings':[candidate['finding']]},'new-'+str(i))
-            candidate['finding']=checked['findings'][0]
-        source_cards = sources.cards() if sources else None
-        try:
-            augmented=augment_ledger(final,ledger,paper,source_cards,validate=False,
-                                     require_adjudicated_secondary=True)
-        except ValueError:
-            validation = validate_draft(raw,ledger,paper,source_cards)
-            validation['secondary_replacements_withheld'] = withheld
-            write(out/'synthesis-validation.json', validation)
-            raise
-        write(out/'augmented-ledger.json',augmented)
-        presentation=recover(final,augmented,paper,sources.cards() if sources else None)
-        component_problems,component_ledger=component_diagnostics(raw,ledger)
-        write(out/'synthesis-validation.json', {
-            'version':VERSION, 'valid':presentation['recovered'] is not None or presentation['original']['status']=='valid',
-            'problems':component_problems+destination_diagnostics(final,augmented,presentation.get('changed_fields',[]))
-                if presentation['recovered'] is None and presentation['original']['status']=='failure' else [],
-            'component_ledger':component_ledger,
-            'secondary_replacements_withheld':withheld,
-            'reference_recovery':{k:v for k,v in presentation.items() if k!='recovered'},
-            'preflight':preflight_receipts(out/'investigations'/stage/'synthesis-preflight',raw)})
-        write(out/'presentation-audit.json',{k:v for k,v in presentation.items() if k!='recovered'})
-        if presentation['recovered'] is not None:final=presentation['recovered']
-        elif presentation['original']['status']=='failure':raise ValueError((presentation.get('audit') or presentation['original'])['error'])
-        audit=presentation['audit']
-        write(out/(stage+'-audit.json'),audit)
-        normalized=save_review(root,final,'ensemble-'+stage+'-'+digest(str(out))[:10])
-        package=revision_package({**final,'findings':normalized['findings']},augmented,audit)
-        secondary=adjudicated_secondary(final,augmented,paper,sources.cards() if sources else None)
-        package=attach_adjudicated_secondary(package,secondary,audit_only_secondary(final,augmented))
-        package.update(workflow_version='ensemble-v3',synthesis_policy=synthesis_policy,
-            synthesis_provenance={'policy':synthesis_policy,'input_reviews_sha256':digest((out/'input-reviews.json').read_bytes()),
-                                  'generation_calls':1,'discovery_calls':0 if reused_drafts else len(records),
-                                  'reused_drafts':reused_drafts,'tool_limit':2},reviewer_count=len(records),
-            reviewer_provenance=[r['provenance'] for r in records],candidate_origins={i['issue_id']:i.get('origin',i.get('provenance')) for i in augmented['issues']})
-        if memos:package['focused_evidence_provenance']=[{'memo_sha256':m['memo_sha256'],'memo_path':m['memo_path']} for m in memos]
-        write(out/'editor-package.json',package)
-        save_review(root,package,'ensemble-'+digest(str(out))[:10])
-        write(out/'progress.json',{'status':'complete','usage':observed_usage(out)})
-        return package
+        return finalize_synthesis(root, out, paper, records, ledger, sources.cards() if sources else None,
+                                  protocol, raw, memos=memos)
     except Exception as error:
         write(out/'progress.json',{'status':'blocked','error':str(error)})
         raise
+
+
+def finalize_synthesis(root, out, paper, records, ledger, source_cards, protocol, submitted, *,
+                       memos=(), recovered_request=None):
+    """Apply the same publication checks to a new or recovered model response."""
+    from .ensemble_debate import (augment_ledger, normalize_new_decisions, adjudicated_secondary,
+                                  audit_only_secondary, attach_adjudicated_secondary, guard_secondary_findings)
+    from .synthesis_validation import (VERSION, destination_diagnostics, preflight_receipts,
+                                       component_diagnostics, validate_draft)
+
+    policy = protocol['synthesis_policy']
+    stage = 'debate' if policy == 'debate' else 'ordinary-synthesis'
+    if recovered_request is None:
+        write(out/'responses'/(stage+'-model.json'), submitted)
+    raw, changes = guard_secondary_findings(submitted, withhold_replacements=protocol['provider'] == OPENROUTER)
+    if any(changes.values()):
+        write(out/'responses'/(stage+'-guarded-model.json'), raw)
+    hydrated = hydrate_response(raw, build_registry(paper, source_cards or []))
+    final = {**normalize_new_decisions(hydrated['response']), 'evidence_handle_audit': hydrated['audit']}
+    write(out/'responses'/(stage+'.json'), final)
+    if source_cards is not None:
+        final = bind_sources(final, source_cards)
+    # Apply the existing edit guard to novel candidates before they become reusable inventory.
+    for i, candidate in enumerate(final.get('new_candidates', []), 1):
+        checked = normalize_review(paper, {'summary':'New candidate','findings':[candidate['finding']]}, 'new-'+str(i))
+        candidate['finding'] = checked['findings'][0]
+    try:
+        augmented = augment_ledger(final, ledger, paper, source_cards, validate=False,
+                                   require_adjudicated_secondary=True)
+    except ValueError:
+        validation = validate_draft(raw, ledger, paper, source_cards)
+        write(out/'synthesis-validation.json', {**validation, **changes})
+        raise
+    write(out/'augmented-ledger.json', augmented)
+    presentation = recover(final, augmented, paper, source_cards)
+    component_problems, component_ledger = component_diagnostics(raw, ledger)
+    failure = presentation['recovered'] is None and presentation['original']['status'] == 'failure'
+    write(out/'synthesis-validation.json', {
+        'version': VERSION, 'valid': presentation['recovered'] is not None or presentation['original']['status']=='valid',
+        'problems': component_problems + destination_diagnostics(final, augmented, presentation.get('changed_fields', []))
+            if failure else [],
+        'component_ledger': component_ledger,
+        **changes,
+        'reference_recovery': {k:v for k,v in presentation.items() if k!='recovered'},
+        'preflight': preflight_receipts(out/'investigations'/stage/'synthesis-preflight', submitted),
+    })
+    write(out/'presentation-audit.json', {k:v for k,v in presentation.items() if k!='recovered'})
+    if failure:
+        raise ValueError((presentation.get('audit') or presentation['original'])['error'])
+    if presentation['recovered'] is not None:
+        final = presentation['recovered']
+    audit = presentation['audit']
+    write(out/(stage+'-audit.json'), audit)
+    normalized = save_review(root, final, 'ensemble-'+stage+'-'+digest(str(out))[:10])
+    package = revision_package({**final, 'findings': normalized['findings']}, augmented, audit)
+    secondary = adjudicated_secondary(final, augmented, paper, source_cards)
+    package = attach_adjudicated_secondary(package, secondary, audit_only_secondary(final, augmented))
+    reused_drafts = protocol['mode'] == 'saved-draft-synthesis'
+    package.update(workflow_version='ensemble-v3', synthesis_policy=policy,
+        synthesis_provenance={'policy':policy,'input_reviews_sha256':digest((out/'input-reviews.json').read_bytes()),
+                              'generation_calls':1,'discovery_calls':0 if reused_drafts else len(records),
+                              'reused_drafts':reused_drafts,'tool_limit':2}, reviewer_count=len(records),
+        reviewer_provenance=[r['provenance'] for r in records],
+        candidate_origins={i['issue_id']:i.get('origin',i.get('provenance')) for i in augmented['issues']})
+    if recovered_request is not None:
+        package['synthesis_provenance']['recovered_model_request_sha256'] = recovered_request
+    if memos:
+        package['focused_evidence_provenance'] = [{'memo_sha256':m['memo_sha256'],'memo_path':m['memo_path']} for m in memos]
+    write(out/'editor-package.json', package)
+    save_review(root, package, 'ensemble-'+digest(str(out))[:10])
+    write(out/'progress.json', {'status':'complete','usage':observed_usage(out)})
+    return package
 
 
 def ensemble_review(workspace,output,billing,cutoff,reviewers=2,token_budget=750000,
@@ -328,9 +345,9 @@ def ensemble_review(workspace,output,billing,cutoff,reviewers=2,token_budget=750
 
 
 def _run_ensemble(root,out,paper,billing,cutoff,protocol,options,synthesis_policy, *,
-                  reused=None, synthesis_model=None, max_output_tokens=None, budget=None):
+                  reused=None, synthesis_model=None, max_output_tokens=None, budget=None, recovery=None):
     from .reviewer import review, inspected_images
-    from .resume import archive_attempt, openrouter_usage, completed_synthesis
+    from .resume import archive_attempt, openrouter_usage, completed_synthesis, replay_merged_comment_synthesis
 
     resuming = reused is not None
     reused = reused or {}
@@ -377,6 +394,8 @@ def _run_ensemble(root,out,paper,billing,cutoff,protocol,options,synthesis_polic
         stage = 'debate' if synthesis_policy == 'debate' else 'ordinary-synthesis'
         target = out/stage
         package = completed_synthesis(target,records,synthesis_model) if resuming else None
+        if package is None and recovery == target:
+            package = replay_merged_comment_synthesis(root, target, paper, records)
         if package is None:
             allowance = remaining()
             if resuming:

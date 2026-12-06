@@ -40,8 +40,7 @@ RUN="reports/my-review/general-$(date +%Y%m%d-%H%M%S)"
 peerreview import '/absolute/path/to/manuscript.pdf' "$WORKSPACE" &&
 peerreview verify "$WORKSPACE" &&
 peerreview review "$WORKSPACE" "$RUN" --provider openrouter \
-  --model "$MODEL" --literature-cutoff "$(date +%F)" &&
-peerreview report "$RUN"
+  --model "$MODEL" --literature-cutoff "$(date +%F)"
 ```
 
 Use a fresh `RUN` folder for each new review. Reuse the verified workspace
@@ -62,8 +61,7 @@ The saved review and both reports identify the specialists by role.
 RUN="reports/my-review/specialists-$(date +%Y%m%d-%H%M%S)"
 peerreview review "$WORKSPACE" "$RUN" --provider openrouter --specialist-panel \
   --model publisher/reviewer-model --synthesis-model publisher/synthesis-model \
-  --literature-cutoff "$(date +%F)" &&
-peerreview report "$RUN"
+  --literature-cutoff "$(date +%F)"
 ```
 
 `--model` selects the model shared by all five reviewers.
@@ -90,6 +88,10 @@ provide dated registry snapshots for historical questions.
 If an ensemble stops, resume the same run. The command checks and reuses
 completed reviewer drafts, continues unfinished stages, and writes both
 reports. It keeps earlier attempts and their usage under `attempts/`.
+If a saved OpenRouter synthesis was blocked by extra standalone wording for
+a merged finding, resume can validate and export that response offline.
+The original model response is preserved and the affected issue ID is
+recorded in the synthesis validation audit.
 
 ```bash
 peerreview resume "$RUN"
@@ -117,8 +119,9 @@ for a review that began with live evidence disabled.
 
 #### Editorial recommendation and reports
 
-`peerreview report "$RUN"` writes `REVIEW.md` and `REVIEW.txt` locally from a
-saved run. OpenRouter ensemble synthesis includes an editorial recommendation
+`peerreview review` writes `REVIEW.md` and `REVIEW.txt` when an OpenRouter
+ensemble completes. `peerreview report "$RUN"` regenerates both offline from
+saved results. OpenRouter ensemble synthesis includes an editorial recommendation
 and rationale in both reports. The verdict is Accept, Minor revision, Major
 revision, or Reject. Both reports show the synthesis first, then the
 individual reviews. For a specialist run, each reviewer section names the

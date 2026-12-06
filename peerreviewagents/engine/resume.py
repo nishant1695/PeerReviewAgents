@@ -6,11 +6,11 @@ from pathlib import Path
 
 from .annotations import verify_workspace
 from .file_lock import exclusive_lock
-from .model_runtime import jsonl, reconcile_receipts, source_manifest, verify_credentials
+from .model_runtime import jsonl, model_call, reconcile_receipts, request_identity, source_manifest, usage_row, verify_credentials
 from .models import OPENROUTER, provider_for
 from .source_packet import source_packet_manifest
 from .specialists import reviewer_roles
-from .storage import digest, read
+from .storage import digest, read, write
 
 
 def review_request(workspace, cutoff, *, scaffold_root, domain_support, evidence_mode,
@@ -148,13 +148,83 @@ def completed_synthesis(stage, records, model):
     prior = read(inputs)
     if (protocol.get('provider') != OPENROUTER or not validation.get('valid') or
             package['synthesis_provenance']['input_reviews_sha256'] != digest(inputs.read_bytes()) or
-            len(prior) != len(records) or any(
-                a['review'] != b['review'] or
-                a['provenance'].get('reviewer_role') != b['provenance'].get('reviewer_role') or
-                a['provenance']['source_review_sha256'] != b['provenance']['source_review_sha256']
-                for a, b in zip(prior, records))):
+            not same_review_inputs(prior, records)):
         raise ValueError('Saved synthesis does not match the validated reviewer drafts')
     return package
+
+
+def same_review_inputs(prior, records):
+    return len(prior) == len(records) and all(
+        a['review'] == b['review']
+        and a['provenance'].get('reviewer_role') == b['provenance'].get('reviewer_role')
+        and a['provenance']['source_review_sha256'] == b['provenance']['source_review_sha256']
+        for a, b in zip(prior, records))
+
+
+def merged_comment_stage(run, *, model=None, policy=None, max_output_tokens=None):
+    """Find an older blocked synthesis whose raw response contains a merged comment."""
+    from .ensemble_debate import UNEXPECTED_SECONDARY_FINDING, guard_secondary_findings
+
+    for kind, name in (('debate', 'debate'), ('ordinary', 'ordinary-synthesis')):
+        if policy is not None and kind != policy:
+            continue
+        stage = run/name
+        progress = stage/'progress.json'
+        raw = stage/'responses'/f'{name}-model.json'
+        state = read(progress) if progress.is_file() else {}
+        if (state.get('status') != 'blocked' or state.get('error') != UNEXPECTED_SECONDARY_FINDING
+                or not raw.is_file()):
+            continue
+        protocol = read(stage/'protocol.json')
+        if (protocol.get('provider') != OPENROUTER or protocol.get('synthesis_policy') != kind
+                or (model is not None and protocol['model'] != model)
+                or (max_output_tokens is not None and protocol.get('max_output_tokens') != max_output_tokens)):
+            continue
+        _, changes = guard_secondary_findings(read(raw))
+        if changes['merged_secondary_findings_withheld']:
+            return stage
+    return None
+
+
+def replay_merged_comment_synthesis(root, stage, paper, records):
+    """Recover a receipted model response and run the full synthesis guards offline."""
+    from .ensemble import combine_reviews, finalize_synthesis
+
+    manifest = read(stage/'manifest.json')
+    protocol = read(stage/'protocol.json')
+    inputs = stage/'input-reviews.json'
+    prior = read(inputs)
+    ledger = read(stage/'debate-ledger.json')
+    if (manifest.get('paper_id') != paper['id'] or manifest.get('review_input_sha256') != digest(inputs.read_bytes())
+            or not same_review_inputs(prior, records) or ledger != combine_reviews(paper, prior)):
+        raise ValueError('Saved synthesis does not match the validated reviewer drafts')
+    execution = stage/'execution'
+    usage = openrouter_usage(stage)
+    rows = jsonl(execution/'usage.jsonl')
+    if usage['calls'] != 1 or usage['unknown'] or len(rows) != 1:
+        raise ValueError('Saved synthesis lacks one resolved model receipt')
+    row, = rows
+    identity = row.get('request_sha256', '')
+    if (not isinstance(identity, str) or not re.fullmatch(r'[0-9a-f]{64}', identity)
+            or not row.get('ok') or row.get('provider') != OPENROUTER or row.get('model_requested') != protocol['model']):
+        raise ValueError('Saved synthesis lacks a matching OpenRouter receipt')
+    if usage_row(read(execution/'calls'/f'{identity}.json')) != row:
+        raise ValueError('Saved synthesis usage does not match its OpenRouter receipt')
+    request = read(execution/'calls'/f'{identity}.request.json')
+    images = [Path(path) for path in manifest['images']]
+    if (request.get('identity') != identity or any(digest(path.read_bytes()) != manifest['images'][str(path)] for path in images)
+            or request_identity(protocol, request['prompt'], request['schema'], True, images, execution/'workspace') != identity):
+        raise ValueError('Saved synthesis request or images changed')
+    raw = model_call(protocol, execution, request['prompt'], request['schema'], tools=True,
+                     label='ensemble-'+stage.name, images=images, recover_only=True)
+    if raw != read(stage/'responses'/f'{stage.name}-model.json'):
+        raise ValueError('Saved synthesis response differs from its OpenRouter receipt')
+    tool_config = read(execution/'workspace/tool-config.json')
+    cards = read(stage/'sources/cards.json') if tool_config.get('tool_profile') == 'domains-v1' else None
+    previous = stage/'synthesis-validation-before-recovery.json'
+    if not previous.exists():
+        write(previous, read(stage/'synthesis-validation.json'))
+    return finalize_synthesis(root, stage, paper, prior, ledger, cards, protocol, raw, recovered_request=identity)
 
 
 def resume_ensemble(output, *, workspace=None, synthesis_model=None, synthesis_policy=None,
@@ -202,10 +272,18 @@ def resume_ensemble(output, *, workspace=None, synthesis_model=None, synthesis_p
                   if completed_reviewer(slot, protocol, saved, paper, role)}
         if saved.get('needs_scaffold') and len(reused) != reviewers:
             raise ValueError('This earlier run did not record the Scaffold path for missing reviewers')
-        verify_credentials(None, OPENROUTER)
+        recovery = None
+        if len(reused) == reviewers and root == Path(saved['workspace']).resolve():
+            recovery = merged_comment_stage(run, model=synthesis_model, policy=synthesis_policy,
+                                            max_output_tokens=max_output_tokens)
+        if recovery is None:
+            verify_credentials(None, OPENROUTER)
+        else:
+            saved_protocol = read(recovery/'protocol.json')
+            model, policy = saved_protocol['model'], saved_protocol['synthesis_policy']
         status = _run_ensemble(root, run, paper, None, saved['literature_cutoff'],
                                protocol, options, policy, reused=reused, synthesis_model=model,
-                               max_output_tokens=max_output_tokens, budget=budget)
+                               max_output_tokens=max_output_tokens, budget=budget, recovery=recovery)
         paths = write_reports(run, root)
         return {**status, 'reused_reviewers': sorted(reused),
                 'reports': {kind: str(path) for kind, path in paths.items()}}

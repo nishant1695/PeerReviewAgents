@@ -55,6 +55,15 @@ class SynthesisValidationTests(unittest.TestCase):
         self.assertFalse(result['valid'])
         self.assertEqual(result['problems'][0]['code'], 'missing_final_quote')
 
+    def test_merged_secondary_guard_still_requires_a_valid_component_destination(self):
+        decision = self.raw['decisions'][0]
+        decision.update(presentation='merged', secondary_finding=copy.deepcopy(self.raw['findings'][0]))
+        decision['components'][0]['final_quote'] = 'Please report unrelated sampling dates.'
+        result = validate_draft(self.raw, self.ledger, self.paper)
+        self.assertFalse(result['valid'])
+        self.assertEqual(result['merged_secondary_findings_withheld'], ['issue-1'])
+        self.assertIn('missing_final_quote', {problem['code'] for problem in result['problems']})
+
     def test_secondary_feedback_names_missing_fields_and_preserves_required_wording(self):
         secondary = copy.deepcopy(self.raw['findings'][0])
         secondary.pop('source_urls')

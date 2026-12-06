@@ -116,7 +116,7 @@ def destination_diagnostics(value, ledger, reference_changes=()):
 def validate_draft(raw, ledger, paper, cards=None):
     """Check a model-format response without saving or promoting a review."""
     from .annotations import normalize_review
-    from .ensemble_debate import normalize_new_decisions, augment_ledger, adjudicated_secondary
+    from .ensemble_debate import normalize_new_decisions, augment_ledger, adjudicated_secondary, guard_secondary_findings
     from .ensemble_references import recover
     from .evidence_handles import hydrate_response, build_registry
     from .external_evidence import bind_sources
@@ -127,7 +127,9 @@ def validate_draft(raw, ledger, paper, cards=None):
     component_problems, result['component_ledger'] = component_diagnostics(raw, ledger)
     result['problems'] = list(component_problems)
     try:
-        hydrated = hydrate_response(raw, build_registry(paper, cards or []))
+        guarded, changes = guard_secondary_findings(raw)
+        result['merged_secondary_findings_withheld'] = changes['merged_secondary_findings_withheld']
+        hydrated = hydrate_response(guarded, build_registry(paper, cards or []))
         final = normalize_new_decisions(hydrated['response'])
         if cards is not None:
             final = bind_sources(final, cards)

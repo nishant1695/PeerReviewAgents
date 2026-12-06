@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-from peerreviewagents.engine import external_evidence, model_runtime, openrouter
+from peerreviewagents.engine import ensemble_debate, external_evidence, model_runtime, openrouter
 from peerreviewagents.engine.api import evidence_registry
 from peerreviewagents.engine.__main__ import main
 from peerreviewagents.engine.ensemble import observed_usage
@@ -58,7 +58,8 @@ def sample_workspace(workspace):
 
 @pytest.mark.skipif(not all(shutil.which(tool) for tool in ('pdftotext', 'pdftoppm')),
                     reason='PDF import and page rendering require Poppler')
-def test_openrouter_review_renders_a_pdf_and_runs_synthesis(monkeypatch, tmp_path):
+@pytest.mark.parametrize('blocked_legacy_stage', [False, True])
+def test_openrouter_review_renders_a_pdf_and_runs_synthesis(monkeypatch, tmp_path, blocked_legacy_stage):
     source = Path(__file__).parents[1] / 'fixtures' / 'single-column.pdf'
     workspace, run = tmp_path / 'workspace', tmp_path / 'review'
     main(['import', str(source), str(workspace)])
@@ -111,11 +112,11 @@ def test_openrouter_review_renders_a_pdf_and_runs_synthesis(monkeypatch, tmp_pat
             value['editorial_recommendation'] = RECOMMENDATION
             value.update(new_candidates=[], decisions=[{
                 'issue_id': 'r1-issue-1', 'scientific_status': 'supported_clarification',
-                'presentation': 'primary', 'strongest_criticism': 'Clarify the procedure.',
+                'presentation': 'merged', 'strongest_criticism': 'Clarify the procedure.',
                 'strongest_author_defense': 'The paper states what was measured.',
                 'decisive_question': 'How was the measurement made?',
                 'decision_reason': 'Retain the clarification.', 'evidence': [{'evidence_handle': handle}],
-                'secondary_finding': None, 'components': [{
+                'secondary_finding': {**finding, 'comment': 'Extra standalone wording.'}, 'components': [{
                     'component_id': 'r1-issue-1-part-1', 'treatment': 'preserved',
                     'final_finding_number': 1, 'final_quote': finding['comment'],
                     'reason': 'The request is retained.', 'evidence': [],
@@ -126,18 +127,49 @@ def test_openrouter_review_renders_a_pdf_and_runs_synthesis(monkeypatch, tmp_pat
                 assert payload['messages'][1]['content'][1]['image_url']['url'].startswith('data:image/png;')
                 return tool_call('validate_synthesis', {'draft_json': json.dumps(value)})
             if step == 5:
-                assert json.loads(payload['messages'][-1]['content'])['valid']
+                assert json.loads(payload['messages'][-1]['content'])['valid'] is not blocked_legacy_stage
                 return completion({'role': 'assistant', 'content': 'The synthesis check is complete.'})
         return completion({'role': 'assistant', 'content': json.dumps(value)})
 
     mocked_api(monkeypatch, respond)
-    main(['review', str(workspace), str(run), '--provider', 'openrouter', '--model', MODEL,
-          '--reviewers', '1', '--literature-cutoff', '2024-01-01'])
-    main(['report', str(run)])
+    argv = ['review', str(workspace), str(run), '--provider', 'openrouter', '--model', MODEL,
+            '--reviewers', '1', '--literature-cutoff', '2024-01-01']
+    if blocked_legacy_stage:
+        def legacy_guard(response, **kwargs):
+            return response, {'secondary_replacements_withheld': [], 'merged_secondary_findings_withheld': []}
+
+        with monkeypatch.context() as old:
+            old.setattr(ensemble_debate, 'guard_secondary_findings', legacy_guard)
+            with pytest.raises(ValueError, match='Only retained secondary concerns'):
+                main(argv)
+        assert not (run/'REVIEW.md').exists()
+        draft = (run/'reviewer-1/editor-package.json').read_bytes()
+        raw_path = run/'debate/responses/debate-model.json'
+        raw = raw_path.read_bytes()
+        audit = run/'debate/synthesis-validation.json'
+        blocked = read(audit)
+        monkeypatch.delenv('OPENROUTER_API_KEY')
+        tampered = read(raw_path)
+        write(raw_path, {**tampered, 'summary': 'Altered saved response'})
+        with pytest.raises(SystemExit):
+            main(['resume', str(run)])
+        assert not (run/'REVIEW.md').exists() and len(requests) == 6
+        raw_path.write_bytes(raw)
+        main(['resume', str(run), '--token-budget', '1'])
+        assert (run/'reviewer-1/editor-package.json').read_bytes() == draft
+        assert raw_path.read_bytes() == raw
+        assert read(run/'debate/synthesis-validation-before-recovery.json') == blocked
+        assert read(run/'editor-package.json')['synthesis_provenance']['recovered_model_request_sha256']
+    else:
+        main(argv)
     assert len(requests) == 6
     assert read(run / 'progress.json')['status'] == 'complete'
     assert read(run / 'protocol.json')['evidence_policy'] == 'live'
-    assert read(run / 'debate/synthesis-validation.json')['valid']
+    validation = read(run / 'debate/synthesis-validation.json')
+    assert validation['valid'] and validation['merged_secondary_findings_withheld'] == ['r1-issue-1']
+    assert validation['preflight']['submitted_draft_preflight_passed'] is not blocked_legacy_stage
+    assert read(run/'debate/responses/debate-model.json')['decisions'][0]['secondary_finding']
+    assert read(run/'debate/responses/debate-guarded-model.json')['decisions'][0]['secondary_finding'] is None
     assert read(run / 'editor-package.json')['findings'][0]['placement'] == 'anchored'
     assert read(run / 'editor-package.json')['editorial_recommendation'] == RECOMMENDATION
     assert 'Clarify the measurement procedure.' in (run / 'REVIEW.md').read_text()
@@ -145,6 +177,7 @@ def test_openrouter_review_renders_a_pdf_and_runs_synthesis(monkeypatch, tmp_pat
         report = (run / f'REVIEW.{suffix}').read_text()
         assert report.count('Editorial recommendation') == 1
         assert 'Minor revision' in report and RECOMMENDATION['rationale'] in report
+        assert 'Extra standalone wording.' not in report
     assert observed_usage(run) == {'calls': 2, 'receipts': 2, 'observed_tokens': 138, 'unknown': False}
     assert not list(run.rglob('billing_confirmation.json'))
     assert all(KEY not in path.read_text() for path in run.rglob('*.json'))

@@ -63,8 +63,7 @@ peerreview import "$PDF" "$WORKSPACE" &&
 peerreview verify "$WORKSPACE" &&
 peerreview review "$WORKSPACE" "$RUN" --provider openrouter --specialist-panel \
   --model "$REVIEWER_MODEL" --synthesis-model "$SYNTHESIS_MODEL" \
-  --literature-cutoff "$(date +%F)" &&
-peerreview report "$RUN"
+  --literature-cutoff "$(date +%F)"
 ```
 
 The specialist panel assigns one independent review each to Scientific
@@ -80,8 +79,9 @@ directly to public sources such as Europe PMC, Crossref, ClinicalTrials.gov,
 and OSF when a reviewer or synthesis needs a lookup. The literature cutoff
 bounds eligible search results.
 
-`peerreview report` writes `REVIEW.md` and `REVIEW.txt` offline from saved
-results. For a completed specialist run, both show the final synthesis and
+An OpenRouter ensemble writes `REVIEW.md` and `REVIEW.txt` on completion.
+`peerreview report "$RUN"` can regenerate both offline from saved results.
+For a completed specialist run, both show the final synthesis and
 its editorial recommendation followed by all five reviews labeled by specialty. Each
 specialist's structured review is also saved in
 `reviewer-N/editor-package.json` inside `RUN`. Use `less "$RUN/REVIEW.txt"`
