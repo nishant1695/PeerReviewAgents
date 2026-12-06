@@ -9,6 +9,7 @@ from .annotations import verify_workspace,save_review
 from .model_runtime import model_call,require_subscription,source_manifest,jsonl,verify_credentials
 from .models import OPENROUTER, evidence_policy, provider_for, reasoning_effort
 from .review_schema import COMMON,REVIEW,CLARIFICATION_POLICY
+from .specialists import SPECIALISTS
 from .storage import read,write,digest
 from .discovery import AREAS,DISCOVERY,DESIGN_CHECKS,INVESTIGATION_REVIEW,coverage_record
 from .debate_revision import DEBATE_REVISION,issue_ledger,revision_prompt,revision_package
@@ -221,13 +222,18 @@ def editor_package(final,reviews,paper=None):
     return result
 
 
-def review(workspace,output,billing,cutoff,mode='panel',scaffold_root=None,domain_support=True,evidence_mode='current',source_packet=None,shared_images=None,historical_snapshots=None,model='gpt-5.6-sol',reviewers=2,token_budget=750000,synthesis_policy='debate',*,live_retrieval=True):
+def review(workspace,output,billing,cutoff,mode='panel',scaffold_root=None,domain_support=True,evidence_mode='current',source_packet=None,shared_images=None,historical_snapshots=None,model='gpt-5.6-sol',reviewers=2,token_budget=750000,synthesis_policy='debate',*,live_retrieval=True,specialist_panel=False,synthesis_model=None,reviewer_role=None):
+    if reviewer_role is not None and (mode != 'independent' or reviewer_role not in SPECIALISTS):
+        raise ValueError('A specialist role requires an independent review and a known reviewer role')
     if mode=='ensemble':
         from .ensemble import ensemble_review
         return ensemble_review(workspace,output,billing,cutoff,reviewers=reviewers,token_budget=token_budget,
             scaffold_root=scaffold_root,domain_support=domain_support,evidence_mode=evidence_mode,
             source_packet=source_packet,shared_images=shared_images,historical_snapshots=historical_snapshots,model=model,
-            synthesis_policy=synthesis_policy,live_retrieval=live_retrieval)
+            synthesis_policy=synthesis_policy,live_retrieval=live_retrieval,
+            specialist_panel=specialist_panel,synthesis_model=synthesis_model)
+    if specialist_panel or synthesis_model is not None:
+        raise ValueError('The specialist panel and separate synthesis model require ensemble mode')
     provider=provider_for(model)
     policy = evidence_policy(source_packet, live_retrieval=live_retrieval)
     external_limit = 6 if policy == 'live' else 0
@@ -314,6 +320,8 @@ Use resolve_identifier for exact identifier mapping and search_literature for a 
     if mode=='independent':
         from .investigation_policy import VERSION
         protocol['tool_investigation_policy']=VERSION
+    if reviewer_role is not None:
+        protocol['reviewer_role'] = reviewer_role
     manifest={'protocol':protocol,'source_manifest_sha256':digest((root/'manifest.json').read_bytes()),'code':source_manifest(Path(__file__).parent)}
     if mode=='independent':manifest['independent_session']=str(out)
     if scaffold_root:
@@ -399,7 +407,16 @@ Use resolve_identifier for exact identifier mapping and search_literature for a 
         limit=protocol['investigator_tool_limit']
         instruction='Give your strongest scientific peer review.\n'+DESIGN_CHECKS if mode in ('plain','self-revision') else DISCOVERY.replace('at most three tool calls', f'at most {limit} tool calls')+json.dumps(AREAS)
         if mode=='independent':
-            instruction='Review the entire paper independently. Identify consequential, source-supported scientific concerns and actionable uncertainties. Consider strengths and author explanations. Return up to ten concise candidate findings, overriding the shared five-finding instruction for this discovery stage. Preserve useful secondary concerns. Do not manufacture issues to reach a count. Your candidates will later be assessed alongside other independently produced reviews.'
+            if reviewer_role is None:
+                focus = ('Return up to ten concise candidate findings, overriding the shared five-finding '
+                         'instruction for this discovery stage. ')
+            else:
+                name, mandate = SPECIALISTS[reviewer_role]
+                focus = f'You are the {name} specialist. Keep your findings within this remit. {mandate} '
+            instruction = ('Review the entire paper independently. Identify consequential, source-supported '
+                           'scientific concerns and actionable uncertainties. Consider strengths and author explanations. '
+                           + focus + 'Preserve useful secondary concerns. Do not manufacture issues to reach a count. '
+                           'Your candidates will later be assessed alongside other independently produced reviews.')
             from .investigation_policy import INSTRUCTION
             instruction+='\n'+INSTRUCTION
         prompt=COMMON+'\n'+instruction+'\n'+HANDLE_INSTRUCTION+f'''\nAt most {limit} tool calls. Full extracted text is already provided. Spend tools on missing evidence such as figure pixels or a focused external check. Avoid rereading supplied paragraphs unless necessary. The asset inventory distinguishes available files from captions only.\n'''+json.dumps({'title':paper['title'],'assets':paper['assets'],'references':paper['references']},ensure_ascii=False)+'\n'+handle_manuscript(paper)
@@ -412,7 +429,8 @@ Use resolve_identifier for exact identifier mapping and search_literature for a 
         initial_schema=copy.deepcopy(REVIEW) if mode=='independent' else REVIEW if mode in ('plain','self-revision') else INVESTIGATION_REVIEW
         if mode=='independent':
             from .investigation_policy import with_tool_checks
-            initial_schema['properties']['findings']['maxItems']=10
+            if reviewer_role is None:
+                initial_schema['properties']['findings']['maxItems']=10
             initial_schema=with_tool_checks(initial_schema)
         first=call('independent' if mode=='independent' else 'plain' if mode in ('plain','self-revision') else 'workspace',prompt,limit,
                    initial_schema, images=shared_images)

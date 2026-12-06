@@ -2,6 +2,7 @@
 import textwrap
 from pathlib import Path
 
+from .specialists import SPECIALISTS
 from .storage import read
 
 WIDTH = 88
@@ -25,7 +26,8 @@ def find_workspace(run):
 
 def _reviewer_packages(run):
     folders = [path for path in run.glob('reviewer-*') if path.name.split('-', 1)[1].isdigit()]
-    return [(int(path.name.split('-', 1)[1]), read(path / 'editor-package.json'))
+    return [(int(path.name.split('-', 1)[1]), (_optional(path / 'protocol.json') or {}).get('reviewer_role'),
+             read(path / 'editor-package.json'))
             for path in sorted(folders, key=lambda path: int(path.name.split('-', 1)[1]))
             if (path / 'editor-package.json').is_file()]
 
@@ -42,7 +44,8 @@ def _workflow(protocol, reviewers, synthesis):
     if protocol.get('mode') == 'ensemble':
         policy = 'ordinary' if synthesis is not None and synthesis.name == 'ordinary-synthesis' else 'debate'
         count = protocol.get('reviewers') or reviewers
-        return f'Ensemble: {count} independent reviewers, then one {policy} synthesis'
+        panel = 'specialist' if protocol.get('reviewer_roles') else 'independent'
+        return f'Ensemble: {count} {panel} reviewers, then one {policy} synthesis'
     return f"{protocol.get('mode', 'unknown')} review"
 
 
@@ -103,7 +106,8 @@ def report_blocks(run, workspace=None):
     protocol = _optional(run / 'protocol.json')
     if protocol is None:
         raise ValueError('Not a review run folder: protocol.json is missing')
-    paper_id = (_optional(run / 'manifest.json') or {}).get('paper_id') or protocol.get('paper_id')
+    manifest = _optional(run / 'manifest.json') or {}
+    paper_id = manifest.get('paper_id') or protocol.get('paper_id')
     workspace = Path(workspace).resolve() if workspace else find_workspace(run)
     paper = _optional(workspace / 'paper.json') if workspace else None
     if workspace and paper is None:
@@ -113,7 +117,7 @@ def report_blocks(run, workspace=None):
     reviewers = _reviewer_packages(run)
     synthesis = next((run / name for name in ('debate', 'ordinary-synthesis') if (run / name).is_dir()), None)
     synthesis_protocol = (_optional(synthesis / 'protocol.json') or {}) if synthesis else {}
-    synthesis_model = synthesis_protocol.get('model')
+    synthesis_model = synthesis_protocol.get('model') or manifest.get('plan', {}).get('synthesis_model')
     if synthesis_model == protocol.get('model'):
         synthesis_model = None
     first = _optional(run / 'reviewer-1' / 'protocol.json') or {}
@@ -149,8 +153,9 @@ def report_blocks(run, workspace=None):
         blocks += _review(heading, final, saved_recommendation(run, final))
     else:
         blocks += [('heading2', heading), ('paragraph', 'No final review was produced.')]
-    for number, review in reviewers:
-        blocks += _review(f'Reviewer {number} (independent)', review)
+    for number, role, review in reviewers:
+        label = SPECIALISTS[role][0] if role in SPECIALISTS else 'independent'
+        blocks += _review(f'Reviewer {number} ({label})', review)
     return blocks
 
 

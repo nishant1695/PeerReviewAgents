@@ -13,6 +13,7 @@ from .file_lock import exclusive_lock
 from .model_runtime import model_call,require_subscription,jsonl,source_manifest,verify_credentials
 from .models import OPENROUTER, evidence_policy, provider_for, reasoning_effort
 from .review_schema import with_external_evidence
+from .specialists import SPECIALISTS, reviewer_roles
 from .storage import read,write,digest
 
 
@@ -286,7 +287,14 @@ def debate_reviews(workspace,out,billing,cutoff,records,*,images=(),model='gpt-5
 def ensemble_review(workspace,output,billing,cutoff,reviewers=2,token_budget=750000,
                     scaffold_root=None,domain_support=True,evidence_mode='current',source_packet=None,
                     shared_images=None,historical_snapshots=None,model='gpt-5.6-terra',
-                    synthesis_policy='debate',*,live_retrieval=True):
+                    synthesis_policy='debate',*,live_retrieval=True,specialist_panel=False,synthesis_model=None):
+    provider = provider_for(model)
+    if specialist_panel and provider != OPENROUTER:
+        raise ValueError('The specialist panel requires an OpenRouter reviewer model')
+    if synthesis_model is not None and (provider != OPENROUTER or provider_for(synthesis_model) != OPENROUTER):
+        raise ValueError('Separate reviewer and synthesis models must both use OpenRouter')
+    if specialist_panel:
+        reviewers = len(SPECIALISTS)
     validate_options(reviewers,token_budget)
     if synthesis_policy not in ('debate', 'ordinary'):
         raise ValueError('Synthesis policy must be debate or ordinary')
@@ -297,11 +305,15 @@ def ensemble_review(workspace,output,billing,cutoff,reviewers=2,token_budget=750
     policy = evidence_policy(source_packet, live_retrieval=live_retrieval)
     protocol.update(evidence_mode=evidence_mode,
                     evidence_policy=policy, live_retrieval=policy == 'live')
+    if specialist_panel:
+        protocol['reviewer_roles'] = list(SPECIALISTS)
     _prepare(out,billing,protocol)
     manifest = {'paper_id':paper['id'],'code':source_manifest(Path(__file__).parent),
         'plan':{'independent_reviewers':reviewers,'synthesis_passes':1,'synthesis_policy':synthesis_policy,
                 'max_generation_calls':reviewers+1,
                 'execution':'Fresh isolated sessions, scheduled sequentially to bound usage.'}}
+    if synthesis_model is not None:
+        manifest['plan']['synthesis_model'] = synthesis_model
     options = dict(scaffold_root=scaffold_root, domain_support=domain_support, evidence_mode=evidence_mode,
                    source_packet=source_packet, shared_images=shared_images,
                    historical_snapshots=historical_snapshots)
@@ -311,7 +323,8 @@ def ensemble_review(workspace,output,billing,cutoff,reviewers=2,token_budget=750
     with (out/'ensemble.lock').open('a') as lock:
         exclusive_lock(lock)
         write(out/'manifest.json',manifest)
-        return _run_ensemble(root,out,paper,billing,cutoff,protocol,options,synthesis_policy)
+        return _run_ensemble(root,out,paper,billing,cutoff,protocol,options,synthesis_policy,
+                             synthesis_model=synthesis_model)
 
 
 def _run_ensemble(root,out,paper,billing,cutoff,protocol,options,synthesis_policy, *,
@@ -322,6 +335,7 @@ def _run_ensemble(root,out,paper,billing,cutoff,protocol,options,synthesis_polic
     resuming = reused is not None
     reused = reused or {}
     reviewers = protocol['reviewers']
+    roles = reviewer_roles(protocol)
     token_budget = protocol['token_launch_budget'] if budget is None else budget
     model = protocol['model']
     synthesis_model = synthesis_model or model
@@ -344,7 +358,7 @@ def _run_ensemble(root,out,paper,billing,cutoff,protocol,options,synthesis_polic
     records=[]
     images=list(shared_images)
     try:
-        for index in range(1,reviewers+1):
+        for index, role in enumerate(roles, 1):
             target=out/f'reviewer-{index}'
             if index not in reused:
                 allowance = remaining()
@@ -353,10 +367,12 @@ def _run_ensemble(root,out,paper,billing,cutoff,protocol,options,synthesis_polic
                 write(out/'progress.json',{'status':'running','stage':target.name,'reviewers':reviewers})
                 limit = {'token_budget': allowance} if protocol['provider'] == OPENROUTER else {}
                 review(root,target,billing,cutoff,mode='independent',scaffold_root=options.get('scaffold_root'),
-                    shared_images=shared_images,model=model,**evidence_options,**limit)
+                    shared_images=shared_images,model=model,reviewer_role=role,**evidence_options,**limit)
             path=target/'editor-package.json'
+            specialty = {'reviewer_role': role, 'specialty': SPECIALISTS[role][0]} if role else {}
             records.append({'review':read(path),'provenance':{'reviewer_id':f'reviewer-{index}',
-                'paper_id':paper['id'],'source_review_path':str(path),'source_review_sha256':digest(path.read_bytes()),'origin':'fresh_independent_session'}})
+                'paper_id':paper['id'],'source_review_path':str(path),'source_review_sha256':digest(path.read_bytes()),
+                'origin':'fresh_independent_session',**specialty}})
             images.extend(p for p,label in inspected_images(paper,root,target/'investigations/independent',10))
         stage = 'debate' if synthesis_policy == 'debate' else 'ordinary-synthesis'
         target = out/stage

@@ -8,27 +8,37 @@ the **v0.7.0 evidence-linked review engine** with OpenRouter support.
 
 ## Evidence-linked review in v0.7.0
 
-The engine imports a PDF into a verified workspace, runs two independent
-reviewers by default, and synthesizes their findings. It checks evidence
-references and tracks each reviewer concern through synthesis. The two reports
-contain the final synthesis and the independent reviews. OpenRouter ensembles
-also include a final editorial recommendation and rationale.
+The command-line engine imports a PDF into a verified workspace and checks
+evidence references as it synthesizes the independent reviews. OpenRouter
+ensembles can run the five-specialist panel and include an editorial
+recommendation in both report formats.
 
 ### Install
 
-Use Python 3.10 through 3.13 and install Poppler for PDF text extraction and
-page rendering. On macOS with Homebrew, run `brew install poppler`. On
-Debian or Ubuntu, install `poppler-utils`. Make sure `pdftotext` and `pdftoppm`
-are on your `PATH`.
+From the repository root, set up a virtual environment with Python 3.10
+through 3.13. The PDF workflow needs Poppler's `pdftotext` and `pdftoppm`
+commands on your `PATH`.
+
+On macOS with Homebrew, use a supported interpreter explicitly.
+[Python 3.12](https://formulae.brew.sh/formula/python@3.12) · [Poppler](https://formulae.brew.sh/formula/poppler)
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e .
+brew install python@3.12 poppler
+python3.12 -m venv .venv
 ```
 
-Run the install command from the repository root. It installs RustyPaper,
-Pillow, and the OpenRouter client dependencies from `pyproject.toml`.
+On Debian or Ubuntu, install `poppler-utils` and `python3-venv`. Use
+`python3 -m venv .venv` when your `python3` is in the supported range.
+
+Activate the environment and install this checkout.
+
+```bash
+source .venv/bin/activate
+python -m pip install -e .
+peerreview review --help
+```
+
+The editable install reads the Python dependencies from `pyproject.toml`.
 
 ### Run a PDF with OpenRouter
 
@@ -37,36 +47,53 @@ Use [`.env.example`](.env.example) as a template if you are setting up a new
 file. The installed `peerreview` command loads `.env`. Git ignores the key
 file and the generated files under `reports/`.
 
-Replace `publisher/model` with an exact OpenRouter model ID that supports tool
-calling and JSON Schema structured output. Choose a model that accepts images
-for PDF page or figure inspection. [OpenRouter model catalog](https://openrouter.ai/models)
+Set both model variables to exact OpenRouter model IDs that support tool
+calling and JSON Schema structured output. For PDF page and figure inspection,
+both models should accept images because synthesis can receive pages opened by
+the reviewers. [OpenRouter model catalog](https://openrouter.ai/models)
 
 ```bash
-MODEL='publisher/model'
+REVIEWER_MODEL='publisher/reviewer-model'
+SYNTHESIS_MODEL='publisher/synthesis-model'
 PDF='/absolute/path/to/manuscript.pdf'
 WORKSPACE='reports/my-review/workspace'
-RUN='reports/my-review/run'
+RUN="reports/my-review/run-$(date +%Y%m%d-%H%M%S)"
 
-peerreview import "$PDF" "$WORKSPACE"
-peerreview verify "$WORKSPACE"
-peerreview review "$WORKSPACE" "$RUN" --provider openrouter \
-  --model "$MODEL" --literature-cutoff "$(date +%F)"
+peerreview import "$PDF" "$WORKSPACE" &&
+peerreview verify "$WORKSPACE" &&
+peerreview review "$WORKSPACE" "$RUN" --provider openrouter --specialist-panel \
+  --model "$REVIEWER_MODEL" --synthesis-model "$SYNTHESIS_MODEL" \
+  --literature-cutoff "$(date +%F)" &&
 peerreview report "$RUN"
 ```
 
-Use a fresh run folder for a new review. All model calls go through OpenRouter
-with your API key. Live evidence tools use public services such as Europe PMC,
-Crossref, ClinicalTrials.gov, and OSF directly when reviewers request a lookup.
-The literature cutoff bounds eligible search results.
+The specialist panel assigns one independent review each to Scientific
+Validity, Quantitative Evidence, Contribution and Prior Work, Reporting and
+Reproducibility, and Ethics. Omit `--specialist-panel` for the default two
+general reviewers. When `--synthesis-model` is omitted, synthesis uses the
+reviewer model.
 
-`peerreview report` writes `REVIEW.md` and `REVIEW.txt` from the saved run
-without making model calls. Use `peerreview recommend "$RUN"` to add a
-recommendation to a completed OpenRouter ensemble saved before this feature.
-If an OpenRouter ensemble stops, run
-`peerreview resume "$RUN"` to reuse verified reviewer drafts and continue the
-unfinished stages. See the [engine guide](peerreviewagents/engine/README.md#openrouter)
-for frozen evidence, synthesis retries, and report details. The guide also
-covers [subscription providers](peerreviewagents/engine/README.md#subscription-providers)
+Import each PDF into its own workspace. To review the same PDF again, reuse
+the verified workspace, skip the import, and set `RUN` to a fresh folder.
+All model calls go through OpenRouter. Live evidence tools make requests
+directly to public sources such as Europe PMC, Crossref, ClinicalTrials.gov,
+and OSF when a reviewer or synthesis needs a lookup. The literature cutoff
+bounds eligible search results.
+
+`peerreview report` writes `REVIEW.md` and `REVIEW.txt` offline from saved
+results. For a completed specialist run, both show the final synthesis and
+its editorial recommendation followed by all five reviews labeled by specialty. Each
+specialist's structured review is also saved in
+`reviewer-N/editor-package.json` inside `RUN`. Use `less "$RUN/REVIEW.txt"`
+to read the report from the terminal.
+`peerreview recommend "$RUN"` can add an editorial recommendation to an
+earlier completed OpenRouter ensemble.
+
+If a run stops, use `peerreview resume "$RUN"` to reuse completed drafts and
+finish the remaining stages. See the engine guide for
+[token limits and synthesis retries](peerreviewagents/engine/README.md#resume-a-review),
+[live and frozen evidence](peerreviewagents/engine/README.md#live-evidence),
+[subscription providers](peerreviewagents/engine/README.md#subscription-providers),
 and the [headless API](peerreviewagents/engine/README.md#headless-api).
 
 ## Legacy LangGraph panel
@@ -199,20 +226,22 @@ call on work that is thin or missing something it should have.
 
 ### What a run costs
 
-Cost depends on manuscript length and provider pricing. The default uses Haiku
-for the parallel fan-out, Sonnet for the debate and its synthesis, and Opus only for the
-final editor. Every run writes its exact per-agent spend to `usage.md`.
+Cost depends on manuscript length and provider pricing. The default uses
+Haiku for the parallel reviewers and audits, Sonnet for the debate and its
+synthesis, and Opus for the final editor. When per-agent usage is recorded,
+`usage.md` shows tokens and the cost tracked by the application.
 
-Two levers, both real:
+Use model tags and per-agent overrides to configure the graded split.
+`peerreview --show-panel` previews the resolved model assignments.
+See [Configuration](#configuration).
 
-- **Override the graded split.** Model tags and per-agent overrides can move a
-  stage to another model. See [Configuration](#configuration).
-- **Run it on a free model.** `--provider openrouter --reasoning-model
-  <vendor/model:free>` puts every agent on one free-tier model. Slower, and the
-  panel is only as good as that model, but the bill is zero.
+To use one OpenRouter model for the entire legacy panel, replace the example ID
+with your chosen model.
 
-Every run writes its own per-agent spend to `usage.md`, so the second run can
-be costed from a breakdown instead of a guess.
+```bash
+peerreview legacy-panel paper.pdf --no-tui --provider openrouter \
+  --reasoning-model 'publisher/model:free' --single-model
+```
 
 ### Optional extras
 
@@ -361,7 +390,7 @@ peerreview --list-journals
 # Hand the methods-completeness auditor the supplementary information too
 peerreview paper.pdf --no-tui --si supplementary.pdf
 
-# No web research at all: the only outbound call is to the LLM API
+# Disable the legacy research tools
 peerreview paper.pdf --no-tui --offline
 
 # Browser-based "room" UI: upload + watch agents work
@@ -372,9 +401,8 @@ peerreview serve --host 0.0.0.0 --port 8080   # bind to all interfaces
 `--si` goes to the methods-completeness auditor and nowhere else, untruncated:
 reagent tables and full protocols usually live in the supplement, and that
 auditor is the one checking whether every method is actually described.
-`--offline` strips the research tools from the Contribution and Prior-Work reviewer
-and the citation-integrity auditor, and makes the research router refuse: use
-it when a run has to be reproducible or provably leakage-free.
+`--offline` disables the legacy research tools. Model calls still send review
+inputs to the selected provider.
 
 #### Web UI
 
@@ -493,7 +521,7 @@ the revised draft as a revision instead of a fresh submission:
 
 ```bash
 peerreview revised.pdf --revision-of 20260801-143022-widget-throughput
-peerreview revised.pdf --revision-of <job-id> --author-statement response.md
+peerreview revised.pdf --revision-of 'previous-job-id' --author-statement response.md
 ```
 
 The whole panel runs again: all 5 reviewers, debate, synthesis, editor. But
@@ -653,14 +681,16 @@ Each run writes to `reports/<timestamp>-<slug>/`:
 
 - `desk_screen.md`: triage verdict (only when the desk screen ran)
 - `round.json` (structured record of this round (ids, asks, scores)) what `--revision-of` reads
-- `review_<reviewer>.md` × 8: per-specialist reports
+- `review_<reviewer>.md` contains one report per completed specialist.
 - `audit_methods_completeness.md`, `audit_citation_integrity.md`: the audit lane
 - `audit_revision_compliance.md`: per-item required-revision compliance (revision rounds)
 - `author_response_verification.md`: adjudicated author letter (when one was supplied)
 - `debate_transcript.md`: full advocate/skeptic transcript
+- `debate_synthesis.md` contains the synthesis when the debate runs.
 - `decision_letter.md`: Editor-in-Chief verdict + required revisions
 - `journal_recommendations.md`: tiered venue suggestions (as-is / after-revision / alternative)
 - `summary.md`: one-page roll-up with the verdict badge + target venue + per-reviewer scores + cost
+- `usage.md` records available per-agent usage.
 
 ## Tests
 
@@ -693,31 +723,11 @@ and the end-to-end web pipeline (uploading → running
 
 ## Docker
 
-The legacy web UI ships as a container. Docker Compose connects the bind
-mounts for reports, uploads, and the manuscript cache.
-
-```bash
-cp .env.example .env                    # API keys + HOST_UID/HOST_GID
-cp peerreview.toml.example peerreview.toml
-mkdir -p reports .peerreview-uploads .cache
-
-docker compose up -d --build            # http://localhost:8765
-docker compose logs -f
-docker compose down
-```
-
-Or plain Docker, without the mounts:
-
-```bash
-docker build -t peerreviewagents .
-docker run -p 8765:8765 --env-file .env peerreviewagents
-```
-
-`HOST_UID`/`HOST_GID` in `.env` matter: the container runs as a non-root user
-and writes into bind-mounted host directories, so the ids have to match yours
-or the writes fail with permission errors. The Docker build uses the committed
-`uv.lock`, which still records v0.5.1. For the v0.7.0 evidence-linked workflow,
-use the [editable installation](#install).
+The [Dockerfile](Dockerfile) and [Compose configuration](docker-compose.yml)
+are for the legacy web UI. The build uses `uv sync --locked` and needs a
+lockfile that matches `pyproject.toml`. The committed `uv.lock` still records
+v0.5.1. Use the [editable installation](#install) for the v0.7.0 command-line
+workflow.
 
 ## Paper
 

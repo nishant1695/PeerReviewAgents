@@ -21,6 +21,15 @@ def add_model_arguments(parser):
     parser.add_argument('--model',help=MODEL_HELP)
 
 
+def openrouter_model_id(value):
+    try:
+        if provider_for(value) == OPENROUTER:
+            return value
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError('expected an exact OpenRouter model ID in publisher/model format')
+
+
 def resolve_model(parser,args):
     """Fill the provider default and reject a model that belongs to another provider."""
     if args.provider == OPENROUTER and args.model is None:
@@ -33,8 +42,11 @@ def resolve_model(parser,args):
         parser.error(str(exc))
     if args.provider and provider!=args.provider:
         parser.error(f'{args.model} is not a {args.provider} model')
-    if provider != OPENROUTER and args.billing_confirmation is None:
-        parser.error('--billing-confirmation is required for subscription providers')
+    if provider != OPENROUTER:
+        if args.command == 'review' and (args.specialist_panel or args.synthesis_model is not None):
+            parser.error('--specialist-panel and --synthesis-model require an OpenRouter reviewer model')
+        if args.billing_confirmation is None:
+            parser.error('--billing-confirmation is required for subscription providers')
 
 
 def add_subcommands(sub):
@@ -61,9 +73,13 @@ def add_subcommands(sub):
     p.add_argument('--billing-confirmation',help='Required for Codex and Claude Code subscriptions')
     p.add_argument('--literature-cutoff',required=True,help='Latest eligible publication date, YYYY-MM-DD')
     p.add_argument('--mode',choices=('ensemble','independent','plain','workspace','panel','self-revision'),default='ensemble')
-    p.add_argument('--reviewers',type=int,default=2,help='Independent discovery reviewers for ensemble mode, from 1 to 16 (default 2)')
+    panel=p.add_mutually_exclusive_group()
+    panel.add_argument('--reviewers',type=int,default=2,help='General independent reviewers for ensemble mode, from 1 to 16 (default 2)')
+    panel.add_argument('--specialist-panel',action='store_true',help='Use the five specialist reviewers in an OpenRouter ensemble')
     p.add_argument('--token-budget',type=int,default=750000,help='Ensemble observed-token launch ceiling, not a hard cap on a running call')
     add_model_arguments(p)
+    p.add_argument('--synthesis-model',type=openrouter_model_id,
+                   help='Exact OpenRouter model ID for ensemble synthesis. Defaults to the reviewer model')
     p.add_argument('--source-image',action='append',default=[],help='Original manuscript figure page to attach, at most three')
     p.add_argument('--scaffold-root',help='Use offline advisory checks from this Paper Scaffold checkout')
     p.add_argument('--legacy-tools',action='store_true',help='Use the older fixed tool profile without domain skills')
@@ -133,12 +149,13 @@ def dispatch(parser,args):
         import datetime
         datetime.date.fromisoformat(args.literature_cutoff)
         from .reviewer import review
-        if args.mode!='ensemble' and (args.reviewers!=2 or args.token_budget!=750000):
-            parser.error('--reviewers and --token-budget apply only to ensemble mode')
+        if args.mode!='ensemble' and (args.reviewers!=2 or args.token_budget!=750000 or args.specialist_panel or args.synthesis_model is not None):
+            parser.error('--reviewers, --specialist-panel, --synthesis-model and --token-budget apply only to ensemble mode')
         print(review(args.workspace,args.output,args.billing_confirmation,args.literature_cutoff,args.mode,args.scaffold_root,
                      domain_support=not args.legacy_tools,evidence_mode=args.evidence_mode,source_packet=args.source_packet,
                      historical_snapshots=args.historical_snapshots,model=args.model,reviewers=args.reviewers,
-                     token_budget=args.token_budget,shared_images=args.source_image))
+                     token_budget=args.token_budget,shared_images=args.source_image,
+                     specialist_panel=args.specialist_panel,synthesis_model=args.synthesis_model))
     elif args.command=='resume':
         from .model_runtime import StudyBlocked
         from .resume import resume_ensemble

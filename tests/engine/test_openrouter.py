@@ -15,6 +15,7 @@ from peerreviewagents.engine.__main__ import main
 from peerreviewagents.engine.ensemble import observed_usage
 from peerreviewagents.engine.reviewer import review
 from peerreviewagents.engine.source_packet import source_packet_manifest
+from peerreviewagents.engine.specialists import SPECIALISTS
 from peerreviewagents.engine.storage import digest, read, write
 
 
@@ -460,3 +461,91 @@ def test_recommend_backfills_a_completed_run_and_exports_without_repeating_infer
     with pytest.raises(SystemExit):
         main(['recommend', str(run)])
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_specialist_panel_uses_separate_models_and_restores_saved_assignments(monkeypatch, tmp_path, interrupted):
+    workspace, run = tmp_path / 'paper', tmp_path / 'run'
+    handle = sample_workspace(workspace)
+    synthesis_model = 'another/synthesis-model'
+    roles = list(SPECIALISTS)
+    names = [name for name, _ in SPECIALISTS.values()]
+    requests = []
+    finding = {'title': 'Sample unit', 'kind': 'question', 'severity': 'moderate',
+               'comment': 'Please clarify the sample unit.', 'replacement': '', 'counterevidence': '',
+               'source_urls': [], 'source_evidence': [], 'anchor_handle': handle,
+               'manuscript_evidence_handles': [handle]}
+    monkeypatch.setattr(model_runtime, 'auth_status',
+                        lambda *_: pytest.fail('OpenRouter must not check a subscription login'))
+
+    def respond(request):
+        assert str(request.url) == openrouter.ENDPOINT
+        assert request.headers['authorization'] == 'Bearer ' + KEY
+        payload = json.loads(request.content)
+        stage = read(run / 'progress.json')['stage']
+        model = payload['model']
+        requests.append(stage)
+        value = {'summary': 'Sample review', 'findings': [finding], 'limitations': []}
+        if stage.startswith('reviewer-'):
+            index = int(stage.rsplit('-', 1)[1]) - 1
+            assert model == MODEL
+            prompt = payload['messages'][1]['content'][0]['text']
+            assert [name for name in names if f'You are the {name} specialist' in prompt] == [names[index]]
+            assert read(run / stage / 'protocol.json')['reviewer_role'] == roles[index]
+            if interrupted and stage == 'reviewer-3' and requests.count(stage) == 1:
+                return httpx.Response(429)
+            if 'response_format' not in payload:
+                assert 'search_literature' in {tool['function']['name'] for tool in payload['tools']}
+                return completion({'role': 'assistant', 'content': 'Evidence notes.'}, model=model)
+            schema = payload['response_format']['json_schema']['schema']
+            assert schema['properties']['findings']['maxItems'] == 5
+            value.update(findings=[finding] if index == 0 else [], investigation_summary='Manuscript checked.',
+                         discarded_hypotheses=[], tool_checks=[])
+        else:
+            assert stage == 'debate' and model == synthesis_model
+            ledger = read(run / stage / 'debate-ledger.json')
+            entries = ledger['investigation_context']['reviewers']
+            assert [entry['provenance']['reviewer_role'] for entry in entries] == roles
+            if 'response_format' not in payload:
+                return completion({'role': 'assistant', 'content': 'Synthesis notes.'}, model=model)
+            value.update(editorial_recommendation=RECOMMENDATION, new_candidates=[], decisions=[{
+                'issue_id': 'r1-issue-1', 'scientific_status': 'supported_clarification', 'presentation': 'primary',
+                'strongest_criticism': 'Sample unit is unclear.', 'strongest_author_defense': 'A count is given.',
+                'decisive_question': 'What was counted?', 'decision_reason': 'Keep the clarification.',
+                'evidence': [{'evidence_handle': handle}], 'secondary_finding': None, 'components': [{
+                    'component_id': 'r1-issue-1-part-1', 'treatment': 'preserved', 'final_finding_number': 1,
+                    'final_quote': finding['comment'], 'reason': 'The request is retained.', 'evidence': [],
+                }],
+            }])
+        return completion({'role': 'assistant', 'content': json.dumps(value)}, model=model)
+
+    mocked_api(monkeypatch, respond)
+    argv = ['review', str(workspace), str(run), '--provider', 'openrouter', '--specialist-panel',
+            '--model', MODEL, '--synthesis-model', synthesis_model, '--literature-cutoff', '2024-01-01']
+    if interrupted:
+        with pytest.raises(model_runtime.StudyBlocked, match='HTTP 429'):
+            main(argv)
+        completed = run / 'reviewer-1' / 'protocol.json'
+        identity = read(completed)
+        write(completed, {**identity, 'reviewer_role': roles[1]})
+        before = len(requests)
+        with pytest.raises(SystemExit):
+            main(['resume', str(run)])
+        assert len(requests) == before
+        write(completed, identity)
+        main(['resume', str(run)])
+        assert not {'reviewer-1', 'reviewer-2'}.intersection(requests[before:])
+    else:
+        main(argv)
+        main(['report', str(run)])
+
+    assert read(run / 'protocol.json')['reviewer_roles'] == roles
+    assert read(run / 'manifest.json')['plan']['synthesis_model'] == synthesis_model
+    assert read(run / 'progress.json')['status'] == 'complete'
+    assert read(run / 'debate' / 'synthesis-validation.json')['valid']
+    package = read(run / 'editor-package.json')
+    assert package['reviewer_count'] == 5 and package['editorial_recommendation'] == RECOMMENDATION
+    for suffix in ('md', 'txt'):
+        report = (run / f'REVIEW.{suffix}').read_text()
+        assert '5 specialist reviewers' in report and synthesis_model in report
+        assert all(f'Reviewer {index} ({name})' in report for index, name in enumerate(names, 1))

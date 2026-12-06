@@ -9,6 +9,7 @@ from .file_lock import exclusive_lock
 from .model_runtime import jsonl, reconcile_receipts, source_manifest, verify_credentials
 from .models import OPENROUTER, provider_for
 from .source_packet import source_packet_manifest
+from .specialists import reviewer_roles
 from .storage import digest, read
 
 
@@ -103,7 +104,7 @@ def archive_attempt(run, stage):
         stage.rename(archive/stage.name)
 
 
-def completed_reviewer(slot, protocol, saved, paper):
+def completed_reviewer(slot, protocol, saved, paper, role):
     """Recognize a committed draft, even if the final progress write was interrupted."""
     from .ensemble import combine_reviews
 
@@ -117,6 +118,7 @@ def completed_reviewer(slot, protocol, saved, paper):
     identity = read(slot/'protocol.json')
     if (identity.get('mode') != 'independent' or identity.get('provider') != OPENROUTER
             or identity.get('model') != protocol['model'] or identity.get('paper_id') != paper['id']
+            or identity.get('reviewer_role') != role or manifest['protocol'].get('reviewer_role') != role
             or identity.get('literature_cutoff') != saved['literature_cutoff']
             or manifest.get('source_manifest_sha256') != saved['workspace_sha256']):
         raise ValueError(f'{slot.name} was created from different review inputs')
@@ -148,6 +150,7 @@ def completed_synthesis(stage, records, model):
             package['synthesis_provenance']['input_reviews_sha256'] != digest(inputs.read_bytes()) or
             len(prior) != len(records) or any(
                 a['review'] != b['review'] or
+                a['provenance'].get('reviewer_role') != b['provenance'].get('reviewer_role') or
                 a['provenance']['source_review_sha256'] != b['provenance']['source_review_sha256']
                 for a, b in zip(prior, records))):
         raise ValueError('Saved synthesis does not match the validated reviewer drafts')
@@ -187,6 +190,7 @@ def resume_ensemble(output, *, workspace=None, synthesis_model=None, synthesis_p
         if max_output_tokens is not None and (type(max_output_tokens) is not int or max_output_tokens <= 0):
             raise ValueError('Synthesis output tokens must be a positive integer')
         slots = [run/f'reviewer-{i}' for i in range(1, reviewers+1)]
+        roles = reviewer_roles(protocol)
         saved = manifest.get('review_request') or prior_request(run, slots)
         date.fromisoformat(saved['literature_cutoff'])
         root, paper, options = verified_inputs(saved, workspace)
@@ -194,8 +198,8 @@ def resume_ensemble(output, *, workspace=None, synthesis_model=None, synthesis_p
             raise ValueError('The workspace belongs to a different manuscript')
         for execution in {path.parent.parent for path in run.rglob('*.started.json')}:
             reconcile_receipts(execution)
-        reused = {index for index, slot in enumerate(slots, 1)
-                  if completed_reviewer(slot, protocol, saved, paper)}
+        reused = {index for index, (slot, role) in enumerate(zip(slots, roles), 1)
+                  if completed_reviewer(slot, protocol, saved, paper, role)}
         if saved.get('needs_scaffold') and len(reused) != reviewers:
             raise ValueError('This earlier run did not record the Scaffold path for missing reviewers')
         verify_credentials(None, OPENROUTER)

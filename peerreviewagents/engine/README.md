@@ -29,24 +29,50 @@ Put `OPENROUTER_API_KEY` in the repository's `.env` or in your environment. The
 OpenRouter route uses this key for every model call, including synthesis. It
 requires no Codex or Claude Code subscription or billing confirmation. Set
 `MODEL` to an exact OpenRouter ID with tool calling and JSON Schema support.
-Choose a model that accepts images if the review will inspect PDF pages.
+If reviewers inspect PDF pages, the reviewer and synthesis models both need
+image input because synthesis can receive inspected pages.
 
 ```bash
 MODEL='publisher/model'
 WORKSPACE='reports/my-review/workspace'
-RUN='reports/my-review/run'
+RUN="reports/my-review/general-$(date +%Y%m%d-%H%M%S)"
 
-peerreview import '/absolute/path/to/manuscript.pdf' "$WORKSPACE"
-peerreview verify "$WORKSPACE"
+peerreview import '/absolute/path/to/manuscript.pdf' "$WORKSPACE" &&
+peerreview verify "$WORKSPACE" &&
 peerreview review "$WORKSPACE" "$RUN" --provider openrouter \
-  --model "$MODEL" --literature-cutoff "$(date +%F)"
+  --model "$MODEL" --literature-cutoff "$(date +%F)" &&
 peerreview report "$RUN"
 ```
 
-Use a fresh `RUN` folder for each new review. By default the engine runs two
-independent reviewers and a debate synthesis. Set `--reviewers` to change the
+Use a fresh `RUN` folder for each new review. Reuse the verified workspace
+when reviewing the same PDF again. By default the engine runs two independent
+reviewers and a debate synthesis. Set `--reviewers` to change the general
 reviewer count. The Python `ReviewRequest` accepts the same model ID with
 `billing_confirmation=None`.
+
+#### Five specialist reviewers
+
+The OpenRouter ensemble can assign five independent specialists using
+`--specialist-panel`. Each specialist reads the full manuscript and focuses
+on one area. The roles are Scientific Validity, Quantitative Evidence,
+Contribution and Prior Work, Reporting and Reproducibility, and Ethics.
+The saved review and both reports identify the specialists by role.
+
+```bash
+RUN="reports/my-review/specialists-$(date +%Y%m%d-%H%M%S)"
+peerreview review "$WORKSPACE" "$RUN" --provider openrouter --specialist-panel \
+  --model publisher/reviewer-model --synthesis-model publisher/synthesis-model \
+  --literature-cutoff "$(date +%F)" &&
+peerreview report "$RUN"
+```
+
+`--model` selects the model shared by all five reviewers.
+`--synthesis-model` selects the model for synthesis and the final editorial
+recommendation. Either ensemble uses the reviewer model for synthesis by
+default. Both choices must be exact OpenRouter IDs when using separate
+models. Choose either `--specialist-panel` or `--reviewers`. The default
+ensemble token allowance is 750,000 observed tokens. Use `--token-budget` to
+change the allowance for the reviews and synthesis.
 
 #### Live evidence
 
@@ -54,10 +80,10 @@ Live lookups are enabled by default. Evidence tools can send focused queries
 and exact identifiers directly to Europe PMC, Crossref, ClinicalTrials.gov, OSF,
 and other supported sources. Reviewers and synthesis choose when a lookup is
 relevant. The publication cutoff applies to literature search, and the engine
-enforces request limits. Check each stage's `sources/requests.json` for the live
-requests it made. Use `--source-packet` to restrict lookups to saved records, or
-provide dated registry snapshots with `--historical-snapshots` for historical
-questions.
+enforces request limits. With the default tool profile, a stage that makes
+live requests records them in `sources/requests.json`. Use `--source-packet`
+to restrict lookups to saved records. Use `--historical-snapshots` to
+provide dated registry snapshots for historical questions.
 
 #### Resume a review
 
@@ -74,8 +100,10 @@ peerreview resume "$RUN" --synthesis-policy ordinary \
 ```
 
 Use `--workspace` if the original workspace moved. Resume keeps the run's
-original evidence policy. Start a fresh run to enable live lookups for a review
-that began with live evidence disabled.
+original evidence policy and reviewer assignments, along with the saved
+reviewer and synthesis models. Use `--synthesis-model` on resume to change the
+model for an unfinished synthesis. Start a fresh run to enable live lookups
+for a review that began with live evidence disabled.
 
 - **HTTP 429** means OpenRouter rate-limited the request. Wait for the limit to
   reset and resume. If only synthesis remains, you can select another compatible
@@ -92,7 +120,10 @@ that began with live evidence disabled.
 `peerreview report "$RUN"` writes `REVIEW.md` and `REVIEW.txt` locally from a
 saved run. OpenRouter ensemble synthesis includes an editorial recommendation
 and rationale in both reports. The verdict is Accept, Minor revision, Major
-revision, or Reject.
+revision, or Reject. Both reports show the synthesis first, then the
+individual reviews. For a specialist run, each reviewer section names the
+specialty. The underlying reviewer output is in
+`reviewer-N/editor-package.json` inside `RUN`.
 
 For an earlier completed OpenRouter ensemble, run
 `peerreview recommend "$RUN"` to add the verdict from the saved synthesis and
@@ -114,11 +145,23 @@ The engine defaults to Terra medium and also supports Sol medium, and supports p
 peerreview review workspace run-output --mode panel --literature-cutoff 2026-01-05 --billing-confirmation billing_confirmation.json
 ```
 
-This command performs model inference. The billing confirmation must come from a current account check, record `no_paid_credits_verified: true`, and contain a Unix `checked_at` timestamp less than 24 hours old. The runner also requires an active ChatGPT subscription login. Claude models instead require a Claude Code subscription login and a record from `peerreview confirm-billing`. Do not fabricate this confirmation or use it to enable paid usage.
+This command uses Codex inference and requires an active ChatGPT subscription
+login. Its billing record can use a verified zero-credit check from the last
+24 hours or an authoritative included-allowance snapshot from the last five
+minutes that passes the checks in [`billing.py`](billing.py). For a Claude Code
+subscription run, select `--provider claude-code` and use the billing record
+created by `peerreview confirm-billing` after confirming that paid extra usage
+is disabled.
 
 Use `peerreview report run-output` to [export both reports](#editorial-recommendation-and-reports).
 
-The first reviewer receives the full extracted text and at most three tool calls. Workspace and panel modes ask it to consider claims, comparators, measurement, interventions, replication, and internal consistency before selecting up to three uncertainties for investigation. The final response includes a short coverage record with exact source quotations. Areas can remain unresolved or be inapplicable. The record replaces the mandatory note-saving tool call. It is model-reported coverage, not proof of a complete review.
+The first reviewer receives the full extracted text. With the default tool
+profile, workspace review allows up to six initial tool calls and panel
+review allows up to four. The legacy tool profile allows three. Both modes
+ask the reviewer to consider claims, comparators, measurement, interventions,
+replication, and internal consistency before selecting up to three
+uncertainties for investigation. The response records examined, unresolved,
+and inapplicable areas and preserves exact source quotations where available.
 
 Coverage validation checks that every area appears once and that supplied quotations match the manuscript. Invalid entries remain unresolved. The validated record is saved to the run directory and included in workspace and panel JSON exports. Raw responses are retained separately.
 
